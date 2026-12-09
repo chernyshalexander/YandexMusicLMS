@@ -1204,6 +1204,10 @@ sub _handle_pause_or_stop {
 
     if ($is_chapter) {
         _save_current_progress($client, $track_id, $pos, $dur, 0);
+        if ($pos >= 30 && !$client->pluginData('yandex_curr_play_sent')) {
+            $client->pluginData('yandex_curr_play_sent', 1);
+            _send_book_play($client, $track_id, $album_id, $pos, $dur);
+        }
     } elsif ($pos >= 30 && !$client->pluginData('yandex_curr_play_sent')) {
         $client->pluginData('yandex_curr_play_sent', 1);
         _send_music_play($client, $track_id, $album_id, $pos, $dur);
@@ -1225,6 +1229,10 @@ sub _progress_timer_tick {
 
     if ($is_chapter) {
         _save_current_progress($client, $track_id, $pos, $dur, 0);
+        if ($pos >= 30 && !$client->pluginData('yandex_curr_play_sent')) {
+            $client->pluginData('yandex_curr_play_sent', 1);
+            _send_book_play($client, $track_id, $album_id, $pos, $dur);
+        }
     } elsif ($pos >= 30 && !$client->pluginData('yandex_curr_play_sent')) {
         $client->pluginData('yandex_curr_play_sent', 1);
         _send_music_play($client, $track_id, $album_id, $pos, $dur);
@@ -1407,6 +1415,53 @@ sub _send_music_play {
         sub {
             my $err = shift;
             $log->warn("YANDEX: Failed to report music play for track $track_id: $err");
+        }
+    );
+}
+
+# Report a listened audiobook/podcast chapter to the play service.
+#
+# This is what fills the account's bookshelf ("recently played audiobooks").
+# Verified live on 2026-11-30 against two accounts: a POST /plays carrying the
+# chapter id + album id lifts the album in /non-music/bookshelf/recently-played
+# and sets album.lastListened, while /streams/progress/sync (the position sync
+# in _save_current_progress) does NOT touch the bookshelf at all, and publishing
+# the book queue into the Ynison session does not either (both transports).
+# The server classifies by album type, so a chapter reported this way does not
+# leak into the music history (checked 15 minutes after the report).
+sub _send_book_play {
+    my ($client, $track_id, $album_id, $played_sec, $dur) = @_;
+    return unless $track_id && $album_id;
+
+    my $api = getAPIForClient($client);
+    return unless $api;
+
+    if ($track_id =~ /^(\d+):(\d+)$/) {
+        $track_id = $1;
+        $album_id ||= $2;
+    } elsif ($track_id =~ /^(\d+)/) {
+        $track_id = $1;
+    }
+
+    $log->info("YANDEX: Reporting chapter play for track $track_id (album $album_id, "
+             . int($played_sec || 0) . "s of " . int($dur || 0) . "s)");
+
+    $api->send_play(
+        {
+            trackId            => "$track_id",
+            albumId            => int($album_id),
+            totalPlayedSeconds => int($played_sec || 0),
+            endPositionSeconds => int($played_sec || 0),
+            trackLengthSeconds => int($dur || 0),
+            timestamp          => Plugins::yandex::API::Common::get_iso_timestamp(),
+            changeReason       => 'other_track',
+        },
+        sub {
+            $log->info("YANDEX: Chapter play reported for track $track_id");
+        },
+        sub {
+            my $err = shift;
+            $log->warn("YANDEX: Failed to report chapter play for track $track_id: $err");
         }
     );
 }

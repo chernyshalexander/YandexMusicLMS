@@ -939,19 +939,13 @@ sub handleResumeBookAction {
             $log->info(sprintf("YANDEX: Starting book %s at chapter %d offset %ds",
                 $album_id, $start_idx, $offset_sec));
 
-            # Track last played audiobook locally for quick resume
+            # Cache the album metadata so the new-song hook can attribute the
+            # playback to this book (title lookup in Plugin::_handle_new_song).
+            # The last_played_audiobook pref itself is written by the playback
+            # hooks (new song / progress ticks), not by this click: refreshing
+            # it here would re-freshen a stale book every time the user merely
+            # taps the quick-resume item ("Продолжить") without listening.
             if ($album && $album->{title} && $album_id) {
-                my $userId = eval { Plugins::yandex::Plugin::_getUserIdForClient($client) } || 'default';
-                my $book_info = {
-                    album_id  => $album_id,
-                    title     => $album->{title},
-                    cover_uri => $album->{coverUri} || $album->{ogImage} || '',
-                    timestamp => time(),
-                };
-                $prefs->set("last_played_audiobook_${userId}", $book_info);
-                if ($client && eval { $client->can('pluginData') }) {
-                    $client->pluginData('yandex_last_played_audiobook', $book_info);
-                }
                 my $cache = Slim::Utils::Cache->new();
                 $cache->set('yandex_album_' . $album_id, $album, 86400);
             }
