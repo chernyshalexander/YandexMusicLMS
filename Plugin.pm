@@ -1156,7 +1156,6 @@ sub _handleTrackSwitch {
                     timestamp => time(),
                 };
                 $prefs->set("last_played_audiobook_${userId}", $book_info);
-                $client->pluginData('yandex_last_played_audiobook', $book_info);
             } else {
                 my $api = getAPIForClient($client);
                 if ($api) {
@@ -1175,7 +1174,6 @@ sub _handleTrackSwitch {
                                     timestamp => time(),
                                 };
                                 $prefs->set("last_played_audiobook_${userId}", $book_info);
-                                $client->pluginData('yandex_last_played_audiobook', $book_info);
                             }
                         },
                         sub { }
@@ -1258,13 +1256,11 @@ sub _save_current_progress {
     my $album_id = $client ? $client->pluginData('yandex_curr_album_id') : undef;
     if ($client && $album_id) {
         my $userId = _getUserIdForClient($client) || 'default';
-        my $book_info = $prefs->get("last_played_audiobook_${userId}")
-                     || $client->pluginData('yandex_last_played_audiobook');
+        my $book_info = $prefs->get("last_played_audiobook_${userId}");
         if ($book_info && $book_info->{album_id} == $album_id) {
             $book_info->{track_id}  = $track_id;
             $book_info->{timestamp} = time();
             $prefs->set("last_played_audiobook_${userId}", $book_info);
-            $client->pluginData('yandex_last_played_audiobook', $book_info);
         } else {
             my $cache = Slim::Utils::Cache->new();
             my $meta = eval { $cache->get('yandex_meta_' . $track_id) };
@@ -1284,7 +1280,6 @@ sub _save_current_progress {
                     timestamp => time(),
                 };
                 $prefs->set("last_played_audiobook_${userId}", $new_info);
-                $client->pluginData('yandex_last_played_audiobook', $new_info);
             } elsif ($api) {
                 $api->get_album_with_tracks(
                     $album_id,
@@ -1301,7 +1296,6 @@ sub _save_current_progress {
                                 timestamp => time(),
                             };
                             $prefs->set("last_played_audiobook_${userId}", $new_info);
-                            $client->pluginData('yandex_last_played_audiobook', $new_info);
                         }
                     },
                     sub { }
@@ -1579,8 +1573,9 @@ sub _renderRootMenu {
 
     if ($prefs->get('show_resume_quick_item')) {
         my $userId = _getUserIdForClient($client) || 'default';
-        my $local_book = $prefs->get("last_played_audiobook_${userId}")
-                      || ($client ? $client->pluginData('yandex_last_played_audiobook') : undef);
+        # Per-account pref only: the per-player pluginData fallback leaked the
+        # previous account's book after an account switch on the same player.
+        my $local_book = $prefs->get("last_played_audiobook_${userId}");
 
         my $_build_quick_item = sub {
             my ($album_id, $title, $cover_uri) = @_;

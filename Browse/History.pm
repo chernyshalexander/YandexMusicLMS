@@ -673,8 +673,9 @@ sub handleAudiobooksHistory {
             }
 
             my $userId = eval { Plugins::yandex::Plugin::_getUserIdForClient($client) } || 'default';
-            my $local_book = $prefs->get("last_played_audiobook_${userId}")
-                          || ($client && eval { $client->can('pluginData') } ? $client->pluginData('yandex_last_played_audiobook') : undef);
+            # Per-account pref only: the per-player pluginData fallback leaked the
+            # previous account's book after an account switch on the same player.
+            my $local_book = $prefs->get("last_played_audiobook_${userId}");
 
             for my $item (@raw_items) {
                 $item->{_epoch} = _extract_item_epoch($item);
