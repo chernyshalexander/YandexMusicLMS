@@ -654,6 +654,27 @@ sub _apply_yandex_state {
 
         _ynison_sync_play_pause($client, $remote_paused, $ynison);
     } elsif ($same_queue) {
+        # LMS ahead of the remote index on its own: a natural finish (or a
+        # local skip whose echo has not landed yet). The frame's status is
+        # authored by US in that case, while the queue stayed foreign - the
+        # phone still points at the finished track. Reverting with a jump
+        # restarts the finished track and loops one song forever (logged
+        # 2026-12-10, a wave stuck on track idx 2). The active device owns
+        # the queue progression: publish our index instead.
+        my $status_author = (($player_state->{status} || {})->{version} || {})->{device_id} // '';
+        my $our_idx;
+        if ($status_author eq $ynison->device_id && $ynison->{we_are_active}) {
+            my $cached = $ynison->{yandex_queue}{playable_list} // [];
+            for my $i (0 .. $#$cached) {
+                if (($cached->[$i]{playable_id} // '') eq $lms_track) { $our_idx = $i; last }
+            }
+        }
+        if (defined $our_idx && $our_idx > $remote_idx && $our_idx - $remote_idx <= 2
+            && $ynison->publish_index($our_idx)) {
+            $log->info("YANDEX: Natural advance: LMS idx $our_idx ahead of remote idx $remote_idx; publishing our index");
+            _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
+            _ynison_sync_play_pause($client, $remote_paused, $ynison);
+        } else {
         # Navigate by TRACK ID inside the recorded LMS order: the LMS
         # playlist can diverge from the Ynison playable_list order, and
         # navigating by the Ynison index then plays the wrong track —
@@ -668,6 +689,7 @@ sub _apply_yandex_state {
         _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
         $client->execute(['playlist', 'index', $target]);
         _ynison_sync_play_pause($client, $remote_paused, $ynison);
+        }
     } else {
         $log->info(sprintf('YANDEX: Cast: entity=%s tracks=%d idx=%d track=%s',
             $remote_entity || '(none)', scalar(@$remote_list), $remote_idx, $remote_track));

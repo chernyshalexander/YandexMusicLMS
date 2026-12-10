@@ -313,14 +313,29 @@ sub send_volume_update {
 sub _publish_neighbour {
     my ($self, $delta) = @_;
     return unless $self->{_client}->is_ready;
-    my $queue = dclone($self->{_client}->state->player_queue);
+    my $queue = $self->{_client}->state->player_queue or return;
     my $list = $queue->{playable_list} or return;
     my $idx = $queue->{current_playable_index} // -1;
     my $next = $idx + $delta;
     return if $next < 0 || $next > $#$list;
-    return if defined $self->{published_index} && $next == $self->{published_index};
-    $self->{published_index} = $next;
-    $queue->{current_playable_index} = $next;
+    return $self->publish_index($next);
+}
+
+# The natural-advance counterpart of skip: LMS moved to $idx on its own (the
+# previous track finished), while the phone's queue still points at the old
+# index. The active device owns the queue progression - publishing the
+# advancement here is what stops a natural finish from being reverted into a
+# one-song loop (logged 2026-12-10, a wave stuck on one track).
+sub publish_index {
+    my ($self, $idx) = @_;
+    return 0 unless $self->{_client}->is_ready;
+    return 0 unless defined $idx && $idx >= 0;
+    my $queue = dclone($self->{_client}->state->player_queue) or return 0;
+    my $list = $queue->{playable_list} or return 0;
+    return 0 if $idx > $#$list;
+    return 1 if defined $self->{published_index} && $idx == $self->{published_index};
+    $self->{published_index} = $idx;
+    $queue->{current_playable_index} = $idx;
     $queue->{version} = Plugins::yandex::Ynison::Message::new_version($self->{device_id});
     my $ps = dclone($self->{_client}->state->player_state);
     $ps->{player_queue} = $queue;
@@ -329,7 +344,7 @@ sub _publish_neighbour {
         paused => \0, playback_speed => 1.0,
         version => Plugins::yandex::Ynison::Message::new_version($self->{device_id}),
     };
-    return $self->{_client}->set_player_state($ps);
+    return $self->{_client}->set_player_state($ps) ? 1 : 0;
 }
 
 sub skip_forward { my ($self) = @_; return $self->_publish_neighbour(1) }
