@@ -206,6 +206,19 @@ sub _on_channel_open {
         $self->{reclaim_timer} = $self->{scheduler}{set}->($C->SETTLE_WINDOW() + $C->RECLAIM_DELAY(), sub {
             return unless $self->{ready};
             delete $self->{reclaim_timer};              # the timer already fired
+            # was_active is a memory of BEFORE the drop. The settle window
+            # exists to let the server's first frame land, and that frame is
+            # the server's verdict on who owns the session now: when it names
+            # another device, the session has moved on and reclaiming would
+            # push its rightful owner out (logged 2026-12-10 15:44:34 - the
+            # phone was evicted from its own session after every reset).
+            # No frame at all, or nobody active: the stage is ours to take.
+            my $active = $self->state->active_device_id;
+            if (defined $active && length $active && $active ne $self->{device}{device_id}) {
+                $self->{was_active} = 0;
+                $self->_log('info', "not reclaiming the active device: $active owns the session now");
+                return;
+            }
             $self->_log('info', 'reclaiming the active device after reconnect');
             eval { $self->{on_reclaim}->($self) };
             $self->_log('error', "on_reclaim listener failed: $@") if $@;
