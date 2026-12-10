@@ -100,8 +100,15 @@ queued bytes, for the same reason.
 
 The heartbeat is an h2 PING per tick with the identical liveness semantics of
 Transport::_hb_tick (any inbound traffic counts as alive; a silent pong wait
-fails the channel). Connection: one blocking IO::Socket::SSL dial with ALPN
-h2 (the documented MVP simplification), then non-blocking I/O through
+fails the channel). Connection: a NON-BLOCKING dial with ALPN h2 - async DNS
+(Slim::Networking::Async::DNS), then Slim::Networking::Async::Socket::HTTPS
+created with Blocking => 0, with one write watcher polling connected() until
+the TCP/TLS handshake completes (the _async_connect pattern of
+Slim::Networking::Async), a WS_CONNECT_TIMEOUT dial deadline, and a named
+failure when the negotiated ALPN protocol is not h2. An earlier
+IO::Socket::SSL->new(Timeout) dial blocked the single-threaded LMS event
+loop for the whole DNS+TCP+TLS sequence and stalled player output (the
+"stutter" regression). After the dial: non-blocking I/O through
 Slim::Networking::IO::Select with the Transport write-queue discipline
 (EAGAIN tolerance, per-job delivery timeout).
 
@@ -162,6 +169,7 @@ sub new {
         closed    => 0,
         last_rx   => undef,
         write_armed => 0,            # one write watcher at a time (see _arm_write)
+        dial_timer  => undef,        # the non-blocking dial deadline handle
     }, $class;
 }
 
@@ -197,30 +205,93 @@ sub open {
     $self->{unary_finish} = $o{unary_finish};
 
     my $fh;
-    unless ($self->{test_sock}) {
-        # Documented MVP dial (controller decision): one short BLOCKING TLS
-        # handshake with ALPN h2 inside the event callback, like the legacy
-        # engine; the I/O below is non-blocking as usual.
-        $fh = eval {
-            require IO::Socket::SSL;
-            IO::Socket::SSL->new(
-                PeerHost           => $self->{conn}{host},
-                PeerPort           => $self->{conn}{port},
-                SSL_alpn_protocols => [ $C->GRPC_ALPN() ],
-                Timeout            => $C->WS_CONNECT_TIMEOUT(),
-            );
-        };
-        if ($@ || !$fh) {
-            my $why = $@ ne '' ? $@ : ($! || 'unknown error');
-            $self->_fail("connect failed: $why");
-            return $self;
-        }
-        $self->_log('info', "grpc: blocking TLS dial to $self->{conn}{host}:$self->{conn}{port} (MVP)");
-    }
-    else {
+    if ($self->{test_sock}) {
         $fh = $self->{test_sock};
+        return $self->_on_connect($fh);
     }
-    return $self->_on_connect($fh);
+
+    # WS-parity non-blocking dial: Slim::Networking::Async::Socket::HTTPS is
+    # created with Blocking => 0 (Net::HTTPS::NB), so DNS, TCP and the TLS
+    # handshake never stop the single-threaded LMS event loop - a blocking
+    # dial here stalled player output for the whole handshake (the "stutter"
+    # regression). A write watcher polls connected() until the socket is up
+    # (the _async_connect pattern of Slim::Networking::Async), with a dial
+    # deadline matching WS_CONNECT_TIMEOUT.
+    my $host = $self->{conn}{host};
+    my $port = $self->{conn}{port} // $C->YNISON_PORT();
+    my $dial = sub { $self->_dial_nb($_[0], $port) };
+    if (Slim::Utils::Network::ip_is_ipv4($host)) {
+        $dial->($host);
+        return $self;
+    }
+    require Slim::Networking::Async::DNS;
+    Slim::Networking::Async::DNS->resolve({
+        host => $host,
+        cb   => sub { my ($addr) = @_; return if $self->{closed}; $dial->($addr) },
+        ecb  => sub { return if $self->{closed}; $self->_fail("dial failed: no address for $host") },
+    });
+    return $self;
+}
+
+# The dial itself: a non-blocking Socket::HTTPS + one write watcher polling
+# connected() + a deadline. Only the resolved address goes into the socket;
+# SNI and the certificate check still use the original hostname.
+sub _dial_nb {
+    my ($self, $addr, $port) = @_;
+    return if $self->{closed};
+    require Slim::Networking::Async::Socket::HTTPS;
+    my $fh = eval {
+        Slim::Networking::Async::Socket::HTTPS->new(
+            PeerAddr           => $addr,
+            PeerPort           => $port,
+            SSL_alpn_protocols => [ $C->GRPC_ALPN() ],
+            SSL_hostname       => $self->{conn}{host},
+            Blocking           => 0,
+            Timeout            => $C->WS_CONNECT_TIMEOUT(),
+        );
+    };
+    if ($@ || !$fh) {
+        my $why = $@ ne '' ? $@ : ($! || 'unknown error');
+        $self->_fail("connect failed: $why");
+        return;
+    }
+    $self->{socket} = $fh;
+    if ($self->{scheduler}) {
+        $self->{dial_timer} = $self->{scheduler}{set}->($C->WS_CONNECT_TIMEOUT(), sub {
+            return if $self->{closed};
+            $self->_fail('dial timed out');
+        });
+    }
+    $self->{write_armed} = 1;
+    Slim::Networking::IO::Select::addWrite($fh, sub { $self->_dial_poll(@_) });
+    $self->_log('info', "grpc: non-blocking dial to $self->{conn}{host}:$self->{conn}{port}");
+    return;
+}
+
+# The dial poll: IO::Socket::SSL semantics - connected() returns undef with
+# $! = EWOULDBLOCK while the TCP/TLS handshake is still running.
+sub _dial_poll {
+    my ($self, $fh) = @_;
+    return if $self->{closed};
+    $! = undef;
+    if (!$fh->connected) {
+        return if $!{EWOULDBLOCK} || $!{EAGAIN};    # handshake still in progress
+        $self->_fail("dial failed: $!");
+        return;
+    }
+    Slim::Networking::IO::Select::removeWrite($fh);
+    $self->{write_armed} = 0;
+    if (my $h = delete $self->{dial_timer}) {
+        $self->{scheduler}{kill}->($h) if $self->{scheduler};
+    }
+    my $alpn = eval { $fh->get_alpn_selected };
+    if (defined $alpn && length $alpn && $alpn ne $C->GRPC_ALPN()) {
+        $self->_fail("dial negotiated '$alpn' instead of " . $C->GRPC_ALPN());
+        return;
+    }
+    $self->_log('info', 'grpc: dial connected, ALPN ' . (defined $alpn && length $alpn ? $alpn : 'n/a'));
+    $self->_on_connect($fh);
+    return;
 }
 
 sub _on_connect {
@@ -402,6 +473,9 @@ sub _teardown {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
     if (my $h = delete $self->{bootstrap_timer}) {
+        $self->{scheduler}{kill}->($h) if $self->{scheduler};
+    }
+    if (my $h = delete $self->{dial_timer}) {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
     if (my $fh = delete $self->{socket}) {
