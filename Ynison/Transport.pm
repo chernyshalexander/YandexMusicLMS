@@ -81,10 +81,24 @@ sub new {
         pong_sec  => Plugins::yandex::Ynison::Constants::WS_PING_TIMEOUT_DEFAULT(),
         open      => 0,
         closed    => 0,
+        write_armed => 0,            # one write watcher at a time (see _arm_write)
     }, $class;
 }
 
 sub _log { my ($self, $level, $msg) = @_; $self->{logger}->($level, $msg); return }
+
+# Slim::Networking::IO::Select::addWrite creates a NEW EV watcher on every
+# call and removeWrite stops only the LAST one. A second addWrite while a
+# watcher is already armed leaks it on an always-writable fd - and a leaked
+# level-triggered WRITE watcher spins the event loop at 100% CPU for as long
+# as the socket lives. Arm once; clear the flag wherever removeWrite happens.
+sub _arm_write {
+    my ($self) = @_;
+    return if $self->{write_armed};
+    $self->{write_armed} = 1;
+    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) });
+    return;
+}
 
 sub is_open { $_[0]->{open} ? 1 : 0 }
 
@@ -127,11 +141,12 @@ sub _on_connect {
         return;
     }
     $fh->blocking(0) if $fh->can('blocking');
-    $self->{socket}   = $fh;
-    $self->{read_buf} = '';
-    $self->{write_q}  = [];
-    $self->{decoder}  = Plugins::yandex::Ynison::WSFraming::Decoder->new;
-    $self->{closed}   = 0;
+    $self->{socket}     = $fh;
+    $self->{read_buf}   = '';
+    $self->{write_q}    = [];
+    $self->{write_armed} = 0;
+    $self->{decoder}    = Plugins::yandex::Ynison::WSFraming::Decoder->new;
+    $self->{closed}     = 0;
 
     unshift @{ $self->{write_q} }, {
         data => Plugins::yandex::Ynison::Message::upgrade_request(
@@ -143,7 +158,7 @@ sub _on_connect {
         sent_at  => time(),
         attempts => 0,
     };
-    Slim::Networking::IO::Select::addWrite($fh, sub { $self->_on_writable(@_) });
+    $self->_arm_write;
     Slim::Networking::IO::Select::addRead($fh,  sub { $self->_on_handshake(@_) });
     return;
 }
@@ -173,9 +188,10 @@ sub _teardown {
         Slim::Networking::IO::Select::removeWrite($fh);
         eval { $fh->close } if $fh->can('close');
     }
-    $self->{async}     = undef;
-    $self->{test_sock} = undef;
-    $self->{write_q}   = [];
+    $self->{async}       = undef;
+    $self->{test_sock}   = undef;
+    $self->{write_q}     = [];
+    $self->{write_armed} = 0;
     return;
 }
 
@@ -247,8 +263,7 @@ sub send_text {
         $self->_log('warn', 'write queue overflow, dropped the oldest frame');
     }
     push @{ $self->{write_q} }, { data => $frame, sent_at => time(), attempts => 0 };
-    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) })
-        if $self->{socket};
+    $self->_arm_write if $self->{socket};
     return 1;
 }
 
@@ -262,7 +277,7 @@ sub _queue_ctrl {
         return;
     }
     push @{ $self->{write_q} }, { data => $frame, sent_at => time(), attempts => 0 };
-    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) });
+    $self->_arm_write;
     return;
 }
 
@@ -287,7 +302,10 @@ sub _on_writable {
     }
     if ($n == length $data) {
         shift @{ $self->{write_q} };
-        Slim::Networking::IO::Select::removeWrite($fh) unless @{ $self->{write_q} };
+        unless (@{ $self->{write_q} }) {
+            Slim::Networking::IO::Select::removeWrite($fh);
+            $self->{write_armed} = 0;
+        }
     }
     else {
         $job->{data} = substr($data, $n);              # partial write: keep going,

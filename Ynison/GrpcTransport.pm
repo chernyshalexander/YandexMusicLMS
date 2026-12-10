@@ -161,12 +161,26 @@ sub new {
         open      => 0,
         closed    => 0,
         last_rx   => undef,
+        write_armed => 0,            # one write watcher at a time (see _arm_write)
     }, $class;
 }
 
 sub _log { my ($self, $level, $msg) = @_; $self->{logger}->($level, $msg); return }
 
 sub is_open { $_[0]->{open} ? 1 : 0 }
+
+# Slim::Networking::IO::Select::addWrite creates a NEW EV watcher on every
+# call and removeWrite stops only the LAST one. A second addWrite while a
+# watcher is already armed leaks it on an always-writable fd - and a leaked
+# level-triggered WRITE watcher spins the event loop at 100% CPU for as long
+# as the socket lives. Arm once; clear the flag wherever removeWrite happens.
+sub _arm_write {
+    my ($self) = @_;
+    return if $self->{write_armed};
+    $self->{write_armed} = 1;
+    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) });
+    return;
+}
 
 # open(host =>, path =>, port =>, https =>, headers => [[name, value], ...],
 #      on_open =>, on_text =>, on_close =>, on_error =>
@@ -216,11 +230,12 @@ sub _on_connect {
         return;
     }
     $fh->blocking(0) if $fh->can('blocking');
-    $self->{socket}    = $fh;
-    $self->{write_q}   = [];
-    $self->{grpc_buf}  = '';
-    $self->{unary_msg} = undef;
-    $self->{closed}    = 0;
+    $self->{socket}      = $fh;
+    $self->{write_q}     = [];
+    $self->{grpc_buf}    = '';
+    $self->{unary_msg}   = undef;
+    $self->{closed}      = 0;
+    $self->{write_armed} = 0;
 
     my $c = Plugins::yandex::Ynison::Grpc::H2->new;
     $self->{h2} = $c;
@@ -245,7 +260,7 @@ sub _on_connect {
             $self->_fail('no server SETTINGS within ' . $C->FIRST_FRAME_TIMEOUT() . 's');
         });
     }
-    Slim::Networking::IO::Select::addWrite($fh, sub { $self->_on_writable(@_) });
+    $self->_arm_write;
     Slim::Networking::IO::Select::addRead($fh, sub { $self->_on_readable(@_) });
     $self->{open} = 1;
     return;
@@ -398,6 +413,7 @@ sub _teardown {
     $self->{test_sock} = undef;
     $self->{write_q}   = [];
     $self->{grpc_buf}  = '';
+    $self->{write_armed} = 0;
     $self->{awaiting_settings} = 0;
     return;
 }
@@ -507,8 +523,7 @@ sub _queue_write {
     my $out = $self->{h2}->take_output;
     return unless length $out;
     push @{ $self->{write_q} }, { data => $out, sent_at => time(), attempts => 0 };
-    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) })
-        if $self->{socket};
+    $self->_arm_write if $self->{socket};
     return;
 }
 
@@ -535,7 +550,10 @@ sub _on_writable {
     }
     if ($n == length $data) {
         shift @{ $self->{write_q} };
-        Slim::Networking::IO::Select::removeWrite($fh) unless @{ $self->{write_q} };
+        unless (@{ $self->{write_q} }) {
+            Slim::Networking::IO::Select::removeWrite($fh);
+            $self->{write_armed} = 0;
+        }
     }
     else {
         $job->{data} = substr($data, $n);              # partial write: keep going,
