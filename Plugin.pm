@@ -25,7 +25,9 @@ use Plugins::yandex::API::Async;
 use Plugins::yandex::API::Common;
 use Plugins::yandex::Browse;
 use Plugins::yandex::Browse::InfoMenu;
+use Plugins::yandex::Ynison::Constants ();
 use Plugins::yandex::Ynison::Message ();
+use Plugins::yandex::Ynison::SeekGuard ();
 use Slim::Player::ProtocolHandlers;
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
@@ -33,6 +35,8 @@ use Slim::Utils::Strings qw(string cstring);
 use Slim::Utils::Versions;
 
 use constant CAN_IMPORTER => (Slim::Utils::Versions->compareVersions($::VERSION, '8.0.0') >= 0);
+
+my $YN_C = 'Plugins::yandex::Ynison::Constants';
 
 my $log;
 $log = Slim::Utils::Log->addLogCategory({
@@ -591,7 +595,7 @@ sub _apply_yandex_state {
 
     # Status-only update (play/pause with no track list)
     if (!@$remote_list) {
-        _ynison_sync_play_pause($client, $remote_paused);
+        _ynison_sync_play_pause($client, $remote_paused, $ynison);
         $ynison->update_cached_queue($player_state);
         return;
     }
@@ -618,21 +622,37 @@ sub _apply_yandex_state {
         $same_queue, $remote_track, $lms_track, $remote_paused));
 
     if ($same_queue && $remote_track eq $lms_track) {
-        # Check for remote seek from mobile app (with dynamic progress interpolation)
+        # Remote seek from the mobile app. A bare position comparison is wrong:
+        # LMS starts audio late (fetch, moov, demux, buffer), so the phone's
+        # timeline runs a steady offset ahead and every "difference" used to
+        # turn into a ['time'] seek - a stream reopen (MP4 resume), a deeper
+        # lag and the next false seek 3 s later. Live evidence 2026-12-10:
+        # dragging the volume slider alone produced 3-4 reopens per track.
+        # SeekGuard only acts on a discontinuity of the REMOTE timeline.
         my $remote_pos_ms = $ynison->get_current_progress_ms($status);
         my $remote_pos = int(($remote_pos_ms || 0) / 1000);
         my $local_pos  = int(Slim::Player::Source::songTime($client) || 0);
         my $now        = time();
 
-        if ($now >= ($ynison->{seek_grace_until} // 0)
-            && !$ynison->{relay_frame}
-            && abs($remote_pos - $local_pos) >= 5) {
-            $log->info("YANDEX: Incoming seek from app: $local_pos -> $remote_pos s (interpolated from ${remote_pos_ms}ms)");
-            $ynison->{seek_grace_until} = $now + 3.0;
-            $client->execute(['time', $remote_pos]);
+        # Relay frames repeat a known status: their position is stale, feeding
+        # it to the guard would fake a discontinuity.
+        if (!$ynison->{relay_frame}) {
+            my $guard = $ynison->{seek_guard} //= Plugins::yandex::Ynison::SeekGuard->new;
+            if ($guard->decide(
+                    track       => $remote_track,
+                    remote_ms   => $remote_pos_ms,
+                    local_s     => $local_pos,
+                    now         => $now,
+                    paused      => $remote_paused,
+                    grace_until => $ynison->{seek_grace_until} // 0,
+                )) {
+                $log->info("YANDEX: Incoming seek from app: $local_pos -> $remote_pos s (interpolated from ${remote_pos_ms}ms)");
+                _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_DEFAULT());
+                $client->execute(['time', $remote_pos]);
+            }
         }
 
-        _ynison_sync_play_pause($client, $remote_paused);
+        _ynison_sync_play_pause($client, $remote_paused, $ynison);
     } elsif ($same_queue) {
         # Navigate by TRACK ID inside the recorded LMS order: the LMS
         # playlist can diverge from the Ynison playable_list order, and
@@ -645,13 +665,13 @@ sub _apply_yandex_state {
             }
         }
         $log->info("YANDEX: NEXT/PREV: remote idx $remote_idx track $remote_track -> LMS index $target");
-        $ynison->{seek_grace_until} = time() + 3.0;
+        _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
         $client->execute(['playlist', 'index', $target]);
-        _ynison_sync_play_pause($client, $remote_paused);
+        _ynison_sync_play_pause($client, $remote_paused, $ynison);
     } else {
         $log->info(sprintf('YANDEX: Cast: entity=%s tracks=%d idx=%d track=%s',
             $remote_entity || '(none)', scalar(@$remote_list), $remote_idx, $remote_track));
-        $ynison->{seek_grace_until} = time() + 3.0;
+        _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
         my $remote_pos_ms = $ynison->get_current_progress_ms($status);
         my $remote_pos = int(($remote_pos_ms || 0) / 1000);
         _rebuild_lms_queue_from_yandex($client, $ynison, $queue, $remote_paused, $remote_pos);
@@ -660,8 +680,18 @@ sub _apply_yandex_state {
     $ynison->update_cached_queue($player_state);
 }
 
+# Arm the seek grace window. While it lasts Ynison::SeekGuard honors only
+# divergences far beyond any buffer lag, so the seconds a player spends
+# fetching/parsing/filling after our own action cannot be read as an app seek.
+sub _ynison_arm_grace {
+    my ($ynison, $seconds) = @_;
+    return unless $ynison && $seconds;
+    $ynison->{seek_grace_until} = time() + $seconds;
+    return;
+}
+
 sub _ynison_sync_play_pause {
-    my ($client, $remote_paused) = @_;
+    my ($client, $remote_paused, $ynison) = @_;
     my $is_playing = $client->isPlaying() ? 1 : 0;
     my $is_paused  = $client->isPaused()  ? 1 : 0;
     $log->info(sprintf('YANDEX: sync_play_pause: remote=%d lms_playing=%d lms_paused=%d',
@@ -669,8 +699,12 @@ sub _ynison_sync_play_pause {
     if ($remote_paused && $is_playing) {
         $client->execute(['pause', 1]);
     } elsif (!$remote_paused && $is_paused) {
+        # A resume re-fills the buffer: keep the seek detector quiet while
+        # the player catches up with the timeline it resumed on.
+        _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_RESUME());
         $client->execute(['pause', 0]);
     } elsif (!$remote_paused && !$is_playing) {
+        _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_RESUME());
         $client->execute(['play']);
     }
 }
@@ -956,11 +990,14 @@ sub playerEventCallback {
                 # We are playing Yandex Music, so we reflect local playback events to the Yandex app.
                 if ($command eq 'pause' || $command eq 'play' || $command eq 'newsong') {
                     $ynison->{sent_paused} = $client->isPaused() ? 1 : 0;
+                    # A new track needs seconds to fetch, parse and fill before
+                    # its position means anything (see Ynison::SeekGuard).
+                    _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START()) if $command eq 'newsong';
                     $ynison->update_state();
                     _ynison_maybe_replenish_radio($client, $ynison) if $command eq 'newsong';
                 }
                 elsif ($command eq 'time') {
-                    $ynison->{seek_grace_until} = time() + 3.0;
+                    _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_DEFAULT());
                     $ynison->update_state();
                 }
                 elsif ($command eq 'jump') {

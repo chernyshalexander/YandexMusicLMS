@@ -80,6 +80,21 @@ use constant {
     ERR_UNAUTHENTICATED     => '400160000',
     ERR_TOO_MANY_RECONNECTS => '500140000',
 
+    # Seek detection (Plugin._apply_yandex_state / Ynison::SeekGuard): a genuine
+    # app seek moves the REMOTE timeline itself, while a stable phone-vs-LMS
+    # offset (LMS starts audio late: fetch, moov, demux, buffer) must not reopen
+    # the stream. Live evidence: touching the volume slider made the app author
+    # frames 6-9 s ahead of the interpolated timeline - that is an authoring
+    # artifact, not a seek, hence the asymmetric forward threshold (real
+    # forward drags move tens of seconds; backward drags stay at 5 s).
+    SEEK_MIN_JUMP           => 5,     # s: a remote backward step above this is a seek
+    SEEK_MIN_JUMP_FORWARD   => 15,    # s: forward steps 5-14 s are volume-drag artifacts
+    SEEK_MIN_LOCAL_DELTA    => 3,     # s: skip a seek when the player is already there
+    SEEK_GRACE_BYPASS_DELTA => 15,    # s: inside grace only a divergence this big is honored
+    SEEK_GRACE_DEFAULT      => 3.0,   # after our own seek / jump
+    SEEK_GRACE_TRACK_START  => 6.0,   # a new track needs time to fetch/parse/fill
+    SEEK_GRACE_RESUME       => 5.0,   # a resume re-fills the buffer
+
     SERVER_DISCONNECT_AUTHOR => 'server-paused-on-active-device-disconnecting',
 };
 
