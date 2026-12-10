@@ -344,6 +344,17 @@ sub publish_index {
         paused => \0, playback_speed => 1.0,
         version => Plugins::yandex::Ynison::Message::new_version($self->{device_id}),
     };
+
+    # The compat cache must follow, or every later update_state() looks the
+    # current track up in a stale list, finds nothing and stays silent: the
+    # phone then shows the previous index for as long as the queue lives
+    # (logged 2026-12-10: half an hour on "idx 1" while LMS played on).
+    if (my $cache = $self->{yandex_queue}) {
+        $cache = dclone($cache);
+        $cache->{current_playable_index} = $idx;
+        $cache->{version} = $queue->{version};
+        $self->{yandex_queue} = $cache;
+    }
     return $self->{_client}->set_player_state($ps) ? 1 : 0;
 }
 
