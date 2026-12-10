@@ -98,9 +98,16 @@ queued bytes, for the same reason.
 
 =back
 
-The heartbeat is an h2 PING per tick with the identical liveness semantics of
-Transport::_hb_tick (any inbound traffic counts as alive; a silent pong wait
-fails the channel). Connection: a NON-BLOCKING dial with ALPN h2 - async DNS
+The heartbeat is an h2 PING per tick, but - unlike Transport::_hb_tick - it is
+not a liveness probe: the Ynison front never ACKs an HTTP/2 PING (verified
+live 2026-12-10 against both the redirector and the state host), and an idle
+state channel is silent by design. The pong wait of the WS transport would
+therefore kill healthy quiet sessions ("no pong within 30s", a reconnect every
+1-2 minutes - the logged bug). Dead and half-open links are detected by the
+TCP keepalive armed after the connect instead (probe after 30 s, 10 s apart,
+3 misses), so the always-armed read watcher receives the kernel's error;
+application traffic, write failures, GOAWAY and stream resets remain the other
+death signals. Connection: a NON-BLOCKING dial with ALPN h2 - async DNS
 (Slim::Networking::Async::DNS), then Slim::Networking::Async::Socket::HTTPS
 created with Blocking => 0, with one write watcher polling connected() until
 the TCP/TLS handshake completes (the _async_connect pattern of
@@ -123,7 +130,9 @@ Slim::Networking::IO::Select with the Transport write-queue discipline
 # Deviations from the WS transport (an h2 byte stream cannot spare bytes):
 # a stalled flush fails the connection instead of dropping the oldest frame,
 # and MAX_WRITE_QUEUE refuses new sends instead of dropping queued bytes.
-# Heartbeat = h2 PING + pong wait, same liveness semantics as _hb_tick.
+# Heartbeat = h2 PING per tick (NAT keepalive + write-path probe). The front
+# does not ACK h2 PINGs, so death is detected by TCP keepalive instead - see
+# _hb_tick and _enable_tcp_keepalive.
 
 use strict;
 use warnings;
@@ -163,7 +172,6 @@ sub new {
         bootstrap_timer  => undef,   # the SETTINGS deadline handle
         heartbeat => undef,          # scheduler handle
         hb_sec    => 0,
-        pong_wait => undef,          # liveness timer handle
         pong_sec  => Plugins::yandex::Ynison::Constants::WS_PING_TIMEOUT_DEFAULT(),
         open      => 0,
         closed    => 0,
@@ -301,6 +309,7 @@ sub _on_connect {
         return;
     }
     $fh->blocking(0) if $fh->can('blocking');
+    $self->_enable_tcp_keepalive($fh);
     $self->{socket}      = $fh;
     $self->{write_q}     = [];
     $self->{grpc_buf}    = '';
@@ -469,9 +478,6 @@ sub _teardown {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
         $self->{heartbeat} = undef;
     }
-    if (my $h = delete $self->{pong_wait}) {
-        $self->{scheduler}{kill}->($h) if $self->{scheduler};
-    }
     if (my $h = delete $self->{bootstrap_timer}) {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
@@ -515,32 +521,41 @@ sub set_heartbeat {
 
 sub set_ping_timeout { $_[0]->{pong_sec} = $_[1] if $_[1] && $_[1] > 0; return }
 
+# Heartbeat: an h2 PING per tick keeps the NAT mapping warm and exercises the
+# write path. It is NOT a liveness probe: the Ynison front never ACKs an
+# HTTP/2 PING (verified live 2026-12-10 against both the redirector host and
+# the state host - SETTINGS and WINDOW_UPDATE arrive, our PING gets nothing),
+# and an idle state channel is silent by design. A silence-based pong wait
+# therefore fired on every quiet session ("no pong within 30s", a reconnect
+# every 1-2 minutes - the logged bug). Dead and half-open links are detected
+# by the TCP keepalive armed in _on_connect: the kernel probes an idle socket
+# and the read path receives the resulting error.
 sub _hb_tick {
     my ($self) = @_;
     return unless $self->{open};
     $self->send_ping;
-    $self->_log('info', sprintf('heartbeat: ping sent; last inbound frame %s s ago; pong_sec=%s sched=%s',
-        defined $self->{last_rx} ? int(time() - $self->{last_rx}) : -1,
-        defined $self->{pong_sec} ? $self->{pong_sec} : 'UNDEF',
-        $self->{scheduler} ? 'yes' : 'NO'));
-    # Liveness: a ping must be answered (pong or any frame) within pong_sec,
-    # or the channel is half-open and the server already dropped us (plan 3.1).
-    if (my $s = $self->{scheduler}) {
-        $self->{pong_wait} = $s->{set}->($self->{pong_sec}, sub {
-            $self->_log('info', 'liveness timer fired; open=' . ($self->{open} ? 1 : 0));
-            return unless $self->{open};
-            $self->_fail('no pong within ' . $self->{pong_sec} . 's');
-        });
-    }
+    $self->_log('info', sprintf('heartbeat: ping sent; last inbound frame %s s ago (the front does not ACK h2 PING)',
+        defined $self->{last_rx} ? int(time() - $self->{last_rx}) : -1));
     $self->{heartbeat} = $self->{scheduler}{set}->($self->{hb_sec}, sub { $self->_hb_tick });
     return;
 }
 
-sub _alive {
-    my ($self) = @_;
-    if (my $h = delete $self->{pong_wait}) {
-        $self->{scheduler}{kill}->($h) if $self->{scheduler};
-    }
+# TCP keepalive tuned for a prompt death detection: probe after 30 s of
+# silence, 10 s apart, 3 misses => the kernel declares the link dead in ~60 s
+# and the always-armed read watcher gets the error. Best effort: the option
+# constants come from the platform's headers.
+sub _enable_tcp_keepalive {
+    my ($self, $fh) = @_;
+    return unless $fh && $fh->can('setsockopt');
+    eval {
+        require Socket;
+        my $one = 1;
+        $fh->setsockopt(Socket::SOL_SOCKET(), Socket::SO_KEEPALIVE(), $one);
+        $fh->setsockopt(Socket::IPPROTO_TCP(), Socket::TCP_KEEPIDLE(),  30)  if defined &Socket::TCP_KEEPIDLE;
+        $fh->setsockopt(Socket::IPPROTO_TCP(), Socket::TCP_KEEPINTVL(), 10)  if defined &Socket::TCP_KEEPINTVL;
+        $fh->setsockopt(Socket::IPPROTO_TCP(), Socket::TCP_KEEPCNT(),   3)   if defined &Socket::TCP_KEEPCNT;
+    };
+    $self->_log('warn', "tcp keepalive setup failed: $@") if $@;
     return;
 }
 
@@ -652,7 +667,6 @@ sub _on_readable {
         return;
     }
     $self->{last_rx} = time();
-    $self->_alive;
     while (1) {    # the bootstrap pause may split a flight: after the request
                    # opens on the settings event, resume the buffered rest
         my @ev = $self->{h2}->feed($buf);
