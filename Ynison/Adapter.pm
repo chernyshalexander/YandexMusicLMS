@@ -207,9 +207,11 @@ sub _on_client_state {
     $self->{published_index} = undef
         if $q_author ne '' && $q_author ne $self->{device_id};
     my $ps = $client->state->player_state;
+    $self->{_frames} = ($self->{_frames} // 0) + 1;
     my $frame = {
         ping => 0,
         device_id                 => $self->{device_id},
+        frame_no                  => $self->{_frames},   # ties the Plugin's decision lines to this frame
         player_state              => $ps,
         active_device_id_optional => $client->state->active_device_id,
         devices                   => $client->state->devices,
@@ -222,26 +224,30 @@ sub _on_client_state {
     };
     $self->{last_frame} = $frame;
 
-    # Live visibility: the first state frame and every meaningful change.
-    $self->{_frames} = ($self->{_frames} // 0) + 1;
-    if ($self->{_frames} == 1
-        || $ev->{item_changed} || $ev->{active_changed} || $ev->{status_is_relay})
+    # Live visibility. EVERY inbound frame is logged (diagnostics 2026-12-10:
+    # a phone command that changes nothing on LMS leaves no other trace - the
+    # command IS a frame, and a frame that used to be skipped silently was
+    # invisible). The roster is a one-time block on the first frame.
     {
         my $st = $client->state;
-        $self->_log('info', sprintf('state #%d: track=%s idx=%s paused=%d active=%s devices=%d echo=%d relay=%d',
-            $self->{_frames},
-            $st->current_track_id // '-', $st->current_index, $st->is_paused,
-            (defined $st->active_device_id ? substr($st->active_device_id, 0, 6) . '…' : '-'),
-            scalar @{ $st->devices }, $ev->{is_echo} ? 1 : 0, $ev->{status_is_relay} ? 1 : 0));
-
         my $stt = $st->status || {};
         my $s_author = (($stt->{version} || {})->{device_id} // '');
         my $q_author = ((($st->player_queue || {})->{version} || {})->{device_id} // '');
-        $self->_log('info', sprintf('  f%d: prog=%s dur=%s paused=%d author=%s qauthor=%s',
-            $self->{_frames}, $stt->{progress_ms} // '-', $stt->{duration_ms} // '-',
-            Plugins::yandex::Ynison::Message::truth($stt->{paused}),
-            ($s_author eq $self->{device_id} ? 'US' : ($s_author || '-')),
-            ($q_author eq $self->{device_id} ? 'US' : ($q_author || '-'))));
+        my $who = sub {
+            my ($id) = @_;
+            return '-' unless defined $id && length $id;
+            return 'US' if $id eq $self->{device_id};
+            return substr($id, 0, 6) . '…';
+        };
+        $self->_log('info', sprintf(
+            'f%d: track=%s idx=%s paused=%d active=%s echo=%d relay=%d item=%d act_chg=%d suppress=%d prog=%s dur=%s author=%s qauthor=%s',
+            $self->{_frames},
+            $st->current_track_id // '-', $st->current_index, $st->is_paused,
+            $who->($st->active_device_id),
+            $ev->{is_echo} ? 1 : 0, $ev->{status_is_relay} ? 1 : 0,
+            $ev->{item_changed} ? 1 : 0, $ev->{active_changed} ? 1 : 0, $ev->{suppress_status} ? 1 : 0,
+            $stt->{progress_ms} // '-', $stt->{duration_ms} // '-',
+            $who->($s_author), $who->($q_author)));
 
         if ($self->{_frames} == 1) {                 # one-time roster: prove our device is published
             for my $d (@{ $st->devices }) {
@@ -264,16 +270,27 @@ sub _on_client_state {
 # --- outbound: mirror LMS playback into Ynison -----------------------------------
 sub update_state {
     my ($self, %opts) = @_;
-    return if $self->{syncing_from_yandex};
+    my $say = sub { $self->_log('info', 'publish: ' . $_[0]) };    # diagnostics 2026-12-10
+    if ($self->{syncing_from_yandex}) {
+        $say->('not sent - a phone frame is being applied right now (syncing_from_yandex)');
+        return;
+    }
     my $client = $self->{client};
-    return unless $self->{_client}->is_ready;
-    return unless $client->isPlaying || $client->isPaused;
+    if (!$self->{_client}->is_ready) {
+        $say->('not sent - the Ynison channel is not connected');
+        return;
+    }
+    unless ($client->isPlaying || $client->isPaused) {
+        $say->('not sent - the LMS player is neither playing nor paused');
+        return;
+    }
 
     my $song = $client->playingSong;
     my ($track_id) = $song && $song->track ? ($song->track->url =~ /yandexmusic:\/\/(\d+)/) : ();
     if (!$track_id) {
         return unless $opts{allow_empty};
         # Local override: publish an empty queue so the phone drops the session.
+        $say->('empty queue - the LMS player is on non-Yandex content');
         $self->{_client}->set_player_state(Plugins::yandex::Ynison::Message::empty_player_state($self->{device_id}));
         return;
     }
@@ -292,13 +309,20 @@ sub update_state {
     }
     if (!defined $our_index) {
         # The LMS track is not part of the Ynison queue: publish an empty state.
-        return unless $opts{allow_empty};
+        if (!$opts{allow_empty}) {
+            $say->("not sent - LMS track $track_id is not in the Ynison queue (a locally started queue, e.g. a DSTM wave: the phone keeps showing the old queue)");
+            return;
+        }
+        $say->("empty queue - LMS track $track_id is not in the Ynison queue");
         $self->{_client}->set_player_state(Plugins::yandex::Ynison::Message::empty_player_state($self->{device_id}));
         return;
     }
 
     # Same playback as the retained queue: report the position only.
-    $self->{_client}->report_status($prog_ms, $dur_ms, $paused, strict => $opts{strict} ? 1 : 0);
+    my $r = $self->{_client}->report_status($prog_ms, $dur_ms, $paused, strict => $opts{strict} ? 1 : 0);
+    $say->(sprintf('status track %s (queue idx %d) prog=%d dur=%d paused=%d -> %s',
+        $track_id, $our_index, $prog_ms, $dur_ms, $paused,
+        $r ? 'sent' : 'not sent (the guard, if not logged just above, is "status unchanged": nothing new for Ynison)'));
     return;
 }
 

@@ -522,6 +522,8 @@ sub disableDSTM {
 }
 
 # Handle incoming state updates from Yandex Ynison
+# Every exit below logs its reason with the frame number: a phone command that
+# changes nothing on LMS is otherwise invisible (diagnostics 2026-12-10).
 sub _handle_yandex_state_update {
     my ($client, $state) = @_;
 
@@ -532,22 +534,34 @@ sub _handle_yandex_state_update {
     return unless $ynison;
 
     # Volume sync is independent of everything else
-    _ynison_sync_volume($client, $ynison, $state->{devices}) if $state->{devices};
+    _ynison_sync_volume($client, $ynison, $state->{devices}, $state->{frame_no}) if $state->{devices};
 
+    my $n                = $state->{frame_no} // '?';
     my $active_device_id = $state->{active_device_id_optional} // '';
     my $was_active       = $ynison->{we_are_active} // 0;
     my $is_active        = ($active_device_id eq $ynison->device_id) ? 1 : 0;
     $ynison->{we_are_active} = $is_active;
+    my $who = $active_device_id eq $ynison->device_id ? 'US'
+            : (length $active_device_id ? substr($active_device_id, 0, 6) . '…' : 'nobody');
 
     # Scenario: Playback taken over by another device (e.g. user pressed Play on phone)
     if ($was_active && !$is_active) {
         my $song = $client->playingSong();
         if ($song && $song->track() && $song->track()->url() =~ /^yandexmusic:/ && $client->isPlaying()) {
-            $log->info("YANDEX: Playback taken over by another device ($active_device_id) — pausing LMS player");
+            $log->info("YANDEX: f$n: active device now $who (was US) - pausing LMS player; LMS is a follower until it is made active again");
             $ynison->{syncing_from_yandex} = 1;
             $client->execute(['pause', 1]);
             $ynison->{syncing_from_yandex} = 0;
         }
+        else {
+            $log->info("YANDEX: f$n: active device now $who (was US) - LMS keeps playing (not a playing Yandex track)");
+        }
+    }
+    elsif (!$is_active) {
+        $log->info("YANDEX: f$n: ignored - LMS is not the active device (active=$who); phone play/pause/next/prev/seek do not reach LMS while another device leads");
+    }
+    else {
+        $log->info("YANDEX: f$n: LMS is the active device - applying the frame");
     }
 
     return unless $is_active;
@@ -562,17 +576,21 @@ sub _handle_yandex_state_update {
     # the compat cache before the echo return or skip direction goes stale.
     $ynison->update_cached_queue($state->{player_state})
         if $state->{echo} || $state->{suppress_status};
-    return if $state->{echo} || $state->{suppress_status};
+    if ($state->{echo} || $state->{suppress_status}) {
+        $log->info("YANDEX: f$n: echo of our own update - not applied (echo=$state->{echo} suppress=$state->{suppress_status})");
+        return;
+    }
     $ynison->{relay_frame} = $state->{relay};
     $ynison->{syncing_from_yandex} = 1;
-    eval { _apply_yandex_state($client, $ynison, $state->{player_state}) };
-    $log->error("YANDEX: Error applying state: $@") if $@;
+    eval { _apply_yandex_state($client, $ynison, $state->{player_state}, $n) };
+    $log->error("YANDEX: f$n: Error applying state: $@") if $@;
     $ynison->{syncing_from_yandex} = 0;
     $ynison->{relay_frame} = 0;
 }
 
 sub _apply_yandex_state {
-    my ($client, $ynison, $player_state) = @_;
+    my ($client, $ynison, $player_state, $n) = @_;
+    $n //= '?';
 
     my $queue  = $player_state->{player_queue} // {};
     my $status = $player_state->{status}       // {};
@@ -595,6 +613,7 @@ sub _apply_yandex_state {
 
     # Status-only update (play/pause with no track list)
     if (!@$remote_list) {
+        $log->info("YANDEX: f$n: status-only frame (no track list): remote paused=$remote_paused - syncing play/pause only");
         _ynison_sync_play_pause($client, $remote_paused, $ynison);
         $ynison->update_cached_queue($player_state);
         return;
@@ -603,10 +622,16 @@ sub _apply_yandex_state {
     my $remote_idx    = $queue->{current_playable_index} // 0;
     my $remote_entity = $queue->{entity_id} // '';
 
-    return unless $remote_idx >= 0 && $remote_idx < @$remote_list;
+    if ($remote_idx < 0 || $remote_idx >= @$remote_list) {
+        $log->info("YANDEX: f$n: ignored - remote index $remote_idx is outside the queue of " . scalar(@$remote_list));
+        return;
+    }
 
     my $remote_track = $remote_list->[$remote_idx]{playable_id} // '';
-    return unless $remote_track;
+    if (!$remote_track) {
+        $log->info("YANDEX: f$n: ignored - the remote queue item at index $remote_idx has no playable id");
+        return;
+    }
 
     my $lms_track = '';
     if (my $song = $client->playingSong()) {
@@ -618,8 +643,8 @@ sub _apply_yandex_state {
 
     my $same_queue = _ynison_is_same_queue($ynison, $remote_list, $remote_entity);
 
-    $log->info(sprintf('YANDEX: state: same_queue=%d remote_track=%s lms_track=%s paused=%d',
-        $same_queue, $remote_track, $lms_track, $remote_paused));
+    $log->info(sprintf('YANDEX: f%s: state: same_queue=%d remote_track=%s lms_track=%s paused=%d',
+        $n, $same_queue, $remote_track, $lms_track, $remote_paused));
 
     if ($same_queue && $remote_track eq $lms_track) {
         # Remote seek from the mobile app. A bare position comparison is wrong:
@@ -646,10 +671,13 @@ sub _apply_yandex_state {
                     paused      => $remote_paused,
                     grace_until => $ynison->{seek_grace_until} // 0,
                 )) {
-                $log->info("YANDEX: Incoming seek from app: $local_pos -> $remote_pos s (interpolated from ${remote_pos_ms}ms)");
+                $log->info("YANDEX: f$n: Incoming seek from app: $local_pos -> $remote_pos s (interpolated from ${remote_pos_ms}ms) - executing time $remote_pos");
                 _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_DEFAULT());
                 $client->execute(['time', $remote_pos]);
             }
+        }
+        else {
+            $log->info("YANDEX: f$n: same track, relay frame - seek check skipped");
         }
 
         _ynison_sync_play_pause($client, $remote_paused, $ynison);
@@ -662,8 +690,9 @@ sub _apply_yandex_state {
         # 2026-12-10, a wave stuck on track idx 2). The active device owns
         # the queue progression: publish our index instead.
         my $status_author = (($player_state->{status} || {})->{version} || {})->{device_id} // '';
+        my $author_is_us  = $status_author eq $ynison->device_id ? 1 : 0;
         my $our_idx;
-        if ($status_author eq $ynison->device_id && $ynison->{we_are_active}) {
+        if ($author_is_us && $ynison->{we_are_active}) {
             my $cached = $ynison->{yandex_queue}{playable_list} // [];
             for my $i (0 .. $#$cached) {
                 if (($cached->[$i]{playable_id} // '') eq $lms_track) { $our_idx = $i; last }
@@ -671,7 +700,7 @@ sub _apply_yandex_state {
         }
         if (defined $our_idx && $our_idx > $remote_idx && $our_idx - $remote_idx <= 2
             && $ynison->publish_index($our_idx)) {
-            $log->info("YANDEX: Natural advance: LMS idx $our_idx ahead of remote idx $remote_idx; publishing our index");
+            $log->info("YANDEX: f$n: Natural advance: LMS idx $our_idx ($lms_track) ahead of remote idx $remote_idx ($remote_track); publishing our index");
             _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
             _ynison_sync_play_pause($client, $remote_paused, $ynison);
         } else {
@@ -685,14 +714,20 @@ sub _apply_yandex_state {
                 if ($ids->[$i] eq $remote_track) { $target = $i; last }
             }
         }
-        $log->info("YANDEX: NEXT/PREV: remote idx $remote_idx track $remote_track -> LMS index $target");
+        # Why this is a jump and not a natural advance - the two differ by
+        # one condition and the difference was invisible in the log.
+        my $why = !$author_is_us             ? "the status is authored by " . ($status_author || 'nobody') . ', not by LMS'
+                : !$ynison->{we_are_active}  ? 'LMS is not the active device'
+                : !defined $our_idx         ? "LMS track $lms_track is not in the Ynison queue"
+                : "LMS idx $our_idx is not 1-2 ahead of remote idx $remote_idx";
+        $log->info("YANDEX: f$n: NEXT/PREV: remote idx $remote_idx track $remote_track -> jumping LMS to index $target (not a natural advance: $why)");
         _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
         $client->execute(['playlist', 'index', $target]);
         _ynison_sync_play_pause($client, $remote_paused, $ynison);
         }
     } else {
-        $log->info(sprintf('YANDEX: Cast: entity=%s tracks=%d idx=%d track=%s',
-            $remote_entity || '(none)', scalar(@$remote_list), $remote_idx, $remote_track));
+        $log->info(sprintf('YANDEX: f%s: Cast: entity=%s tracks=%d idx=%d track=%s',
+            $n, $remote_entity || '(none)', scalar(@$remote_list), $remote_idx, $remote_track));
         _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START());
         my $remote_pos_ms = $ynison->get_current_progress_ms($status);
         my $remote_pos = int(($remote_pos_ms || 0) / 1000);
@@ -713,22 +748,27 @@ sub _ynison_arm_grace {
 }
 
 sub _ynison_sync_play_pause {
-    my ($client, $remote_paused, $ynison) = @_;
+    my ($client, $remote_paused, $ynison, $n) = @_;
     my $is_playing = $client->isPlaying() ? 1 : 0;
     my $is_paused  = $client->isPaused()  ? 1 : 0;
-    $log->info(sprintf('YANDEX: sync_play_pause: remote=%d lms_playing=%d lms_paused=%d',
-        $remote_paused, $is_playing, $is_paused));
+    my $why = $remote_paused ? 'remote paused' : 'remote playing';
     if ($remote_paused && $is_playing) {
+        $log->info("YANDEX: f@{[ $n // '?' ]}: sync_play_pause: $why, LMS playing - pausing LMS");
         $client->execute(['pause', 1]);
     } elsif (!$remote_paused && $is_paused) {
         # A resume re-fills the buffer: keep the seek detector quiet while
         # the player catches up with the timeline it resumed on.
+        $log->info("YANDEX: f@{[ $n // '?' ]}: sync_play_pause: $why, LMS paused - resuming LMS");
         _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_RESUME());
         $client->execute(['pause', 0]);
     } elsif (!$remote_paused && !$is_playing) {
+        $log->info("YANDEX: f@{[ $n // '?' ]}: sync_play_pause: $why, LMS stopped - starting LMS");
         _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_RESUME());
         $client->execute(['play']);
     }
+    # The fourth combination - LMS already matches the remote state - is the
+    # routine one on every status frame, so it is not logged; an applied frame
+    # with no action line after it means exactly that.
 }
 
 sub _ynison_is_same_queue {
@@ -746,22 +786,31 @@ sub _ynison_is_same_queue {
 }
 
 sub _ynison_sync_volume {
-    my ($client, $ynison, $devices) = @_;
+    my ($client, $ynison, $devices, $n) = @_;
     return unless ref $devices eq 'ARRAY';
     my $our_id = $ynison->device_id;
     for my $dev (@$devices) {
         next unless ($dev->{info}{device_id} // '') eq $our_id;
         my $v = ($dev->{volume_info} // {})->{volume};
-        next unless defined $v;
+        $n //= '?';
+        if (!defined $v) {
+            $log->info("YANDEX: f$n: volume - the phone sent no volume for the LMS device");
+            last;
+        }
         my $new_vol = int($v * 100 + 0.5);
         my $cur_vol = int($client->volume() || 0);
         if (abs($new_vol - $cur_vol) >= 2) {
+            $log->info("YANDEX: f$n: volume - phone says $new_vol, LMS is $cur_vol - applying to LMS");
             $ynison->{syncing_from_yandex} = 1;
             $client->execute(['mixer', 'volume', $new_vol]);
             $ynison->{syncing_from_yandex} = 0;
         }
+        else {
+            $log->info("YANDEX: f$n: volume - phone says $new_vol, LMS is $cur_vol - close enough, not applied");
+        }
         last;
     }
+    return;
 }
 
 sub _rebuild_lms_queue_from_yandex {
@@ -926,6 +975,23 @@ sub playerEventCallback {
     my $cmd0    = $request->getRequest(0) || '';
     my $command = $request->getRequest(1) || '';
 
+    # Command trace (diagnostics 2026-12-10). syncing_from_yandex is raised
+    # only around the plugin's own $client->execute() calls made in response
+    # to a phone frame, so it tells a phone-driven command apart from one that
+    # came from the LMS player itself (a remote, the web UI, another plugin,
+    # or LMS advancing its playlist on its own). The latter used to be
+    # invisible: two track changes in 1.6 s with nothing in the log to say
+    # where they came from.
+    if (grep { $_ ne '' } $cmd0, $command) {
+        my $y = $ynison_instances{$client->id()};
+        my $origin = ($y && $y->{syncing_from_yandex}) ? 'PHONE->LMS' : 'LMS-LOCAL';
+        my @args = map { defined $_ ? "$_" : '' } map { $request->getRequest($_) } 2 .. 4;
+        my $song = $client->playingSong();
+        my ($tid) = $song && $song->track ? ($song->track->url =~ /yandexmusic:\/\/(\d+)/) : ();
+        $log->info("YANDEX: cmd [$origin] $cmd0 $command @args"
+            . (defined $tid ? " (LMS playing track $tid)" : ' (LMS playing non-Yandex content)'));
+    }
+
     # Handle power events directly
     if ($cmd0 eq 'power' || $command eq 'power') {
         if (!$client->power() || (defined $request->getRequest(1) && $request->getRequest(1) eq '0')) {
@@ -1031,6 +1097,11 @@ sub playerEventCallback {
                     for my $i (0 .. $#$list) {
                         if (($list->[$i]{playable_id} // '') eq ($tid // '')) { $back = ($i < $cached) ? 1 : 0; last }
                     }
+                    # Diagnostics: an LMS-side jump publishes a skip to Ynison.
+                    # Whether that was a deliberate skip or LMS advancing its
+                    # own playlist is decided by the "cmd [...]" line above.
+                    $log->info("YANDEX: LMS jump -> publishing " . ($back ? 'skip_back' : 'skip_forward')
+                        . " to Ynison (LMS track @{[ $tid // '?' ]}, cached idx $cached, we_are_active=" . ($ynison->{we_are_active} ? 1 : 0) . ")");
                     $back ? $ynison->skip_back : $ynison->skip_forward;
                 }
                 # Remember that we have an active Yandex session

@@ -378,14 +378,15 @@ sub report_status {
     # socket. Strict user commands are exempt (upstream: "strict user commands
     # are not gated").
     if (!$strict && !$paused && !defined $self->state->current_track_id) {
-        $self->_log('warn', 'skipping an unpaused status: the server queue has no current track');
+        $self->_log('info', 'publish: status NOT sent - the server queue has no current track (an unpaused status here closes the socket)');
         return 0;
     }
     if (!$strict && !$self->state->is_active) {
-        return 0;                                        # another device owns the session
+        $self->_log('info', 'publish: status NOT sent - LMS is not the active device (another device owns the session)');
+        return 0;
     }
     if (!$strict && $self->state->status_matches($progress, $duration, $paused)) {
-        return 0;                                        # nothing new for Ynison to learn
+        return 0;                                        # nothing new for Ynison to learn (routine: not logged)
     }
     my $sent = $self->_send(Plugins::yandex::Ynison::Message::update_playing_status(
         progress_ms => $progress, duration_ms => $duration, paused => $paused,
