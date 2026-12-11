@@ -26,7 +26,7 @@ Rules (proto3 semantics, the JSON contract of the WS gateway):
                             repeated fields decode to listrefs ([] when absent)
     varint_i64              digit-strings in and out, exact past 2^53; negative
                             wire values decode to '-N' strings, negative input
-                            clamps to 0 like Message.pm i64()
+                            clamps to 0 like Wire.pm i64()
     bool                    \1 / \0 on decode, any nonzero varint is true
     string_value            plain string in JSON, StringValue{value=1} on the
                             wire; presence is kept for '' on encode
@@ -65,7 +65,7 @@ use Exporter ();
 use Encode ();
 use Scalar::Util qw(looks_like_number);
 
-use Plugins::yandex::Ynison::Message ();    # i64: the int64-as-string convention
+use Plugins::yandex::Ynison::Wire ();       # i64: the int64-as-string convention
 use Plugins::yandex::Ynison::Grpc::Schema ();
 
 our @ISA       = ('Exporter');
@@ -180,7 +180,7 @@ sub _enc_scalar_varint {
 sub _enc_i64 {
     my ($num, $v, $name, $caller) = @_;
     die "encode $caller: '$name' wants a scalar, not a reference\n" if ref $v;
-    my $s = $v =~ /^\d+$/ ? $v : Plugins::yandex::Ynison::Message::i64($v);
+    my $s = $v =~ /^\d+$/ ? $v : Plugins::yandex::Ynison::Wire::i64($v);
     return '' if $s eq '0';
     return _tag($num, 0) . _dec_to_varint($s);
 }
@@ -199,10 +199,10 @@ sub _enc_string {
 }
 
 # The JSON-contract booleans are \1 / \0 - and \0 is a reference, hence TRUE
-# to plain Perl truth. Unwrap references before judging.
+# to plain Perl truth. Unwrap references before judging: the shared rule is
+# Wire::truth (this alias keeps the call sites below short).
 sub _truth {
-    my ($v) = @_;
-    return ref $v ? $$v : $v;
+    return Plugins::yandex::Ynison::Wire::truth(@_);
 }
 
 sub _enc_bytes {    # bytes pass through verbatim, no utf8 handling

@@ -28,11 +28,12 @@ use Time::HiRes ();
 
 use Plugins::yandex::Ynison::Constants ();
 use Plugins::yandex::Ynison::Message ();
+use Plugins::yandex::Ynison::Wire ();
 
 my $C = 'Plugins::yandex::Ynison::Constants';
 
-# \1 / \0 (JSON booleans) and plain values alike.
-sub _truth { my $v = shift; return (ref $v ? $$v : $v) ? 1 : 0 }
+# \1 / \0 (JSON booleans) and plain values alike: the shared rule is Wire::truth.
+sub _truth { return Plugins::yandex::Ynison::Wire::truth(@_) }
 
 sub new {
     my ($class, %o) = @_;
