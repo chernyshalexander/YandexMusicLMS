@@ -326,16 +326,24 @@ sub _on_frame {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
     $self->{saw_frame} = 1;
-    $self->{last_frame_s} = $self->{clock}->();
     $self->{last_event} = $self->{state}->apply_frame($payload);
     $self->{was_active} = $self->state->is_active ? 1 : 0;
-    for my $d (@{ $self->state->devices }) {
-        next if ($d->{info}{device_id} // '') eq $self->{device}{device_id};
-        # Inbound booleans are references: a bare test is always true, which
-        # would count every peer as offline (see Message::truth).
-        next if Plugins::yandex::Ynison::Message::truth($d->{is_offline});
-        $self->{last_peer_s} = $self->{clock}->();
-        last;
+    # Session liveness is PEER activity. An echo of our own publish (or our
+    # own suppressed update) is just the 30-second heartbeat coming back:
+    # counting it as liveness kept the convergence probe from ever firing in
+    # a session the phone had silently left - LMS sat deaf in the abandoned
+    # session for as long as it kept playing (logged 2026-12-11 08:04-08:08:
+    # 50 echoes, zero peer frames, no probe, "LMS не реагирует на команды").
+    unless ($self->{last_event}{is_echo} || $self->{last_event}{suppress_status}) {
+        $self->{last_frame_s} = $self->{clock}->();
+        for my $d (@{ $self->state->devices }) {
+            next if ($d->{info}{device_id} // '') eq $self->{device}{device_id};
+            # Inbound booleans are references: a bare test is always true, which
+            # would count every peer as offline (see Message::truth).
+            next if Plugins::yandex::Ynison::Message::truth($d->{is_offline});
+            $self->{last_peer_s} = $self->{clock}->();
+            last;
+        }
     }
     $self->{policy}->on_healthy;
     if ($self->{on_state}) {
@@ -496,7 +504,13 @@ sub _convergence_tick {
     my ($self) = @_;
     return unless $self->{ready} && !$self->{stopped};
     return if $self->{reconnect_timer};                 # a reconnect owns the socket
-    return if $self->state->is_active;                  # we own the stage: peers join us
+    # Being the active device used to exempt a client from probing ("peers
+    # join the owner's session") - but the controller that MADE us active can
+    # walk away and start its own session, leaving us the stage of an
+    # abandoned one (logged 2026-12-11: the phone transferred a track, left,
+    # and LMS never heard from it again). An active device probes all the
+    # same; the quiet and lonely checks below are the real guards - a session
+    # with actual peer traffic never reaches them.
     my $now = $self->{clock}->();
     # The 1 s tolerance absorbs scheduler skew: the first state frame usually
     # lands a fraction of a second after open, and an exact comparison would
