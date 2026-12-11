@@ -26,6 +26,7 @@ use Plugins::yandex::API::Common;
 use Plugins::yandex::Browse;
 use Plugins::yandex::Browse::InfoMenu;
 use Plugins::yandex::Ynison::Constants ();
+use Plugins::yandex::Ynison::Log ();
 use Plugins::yandex::Ynison::Message ();
 use Plugins::yandex::Ynison::SeekGuard ();
 use Slim::Player::ProtocolHandlers;
@@ -398,11 +399,7 @@ sub _start_ynison_for_player {
             $opts{transport_factory} = sub {
                 my (%f) = @_;
                 return Plugins::yandex::Ynison::Grpc::Transport->new(
-                    logger => sub {
-                        my ($level, $msg) = @_;
-                        my $m = $level eq 'error' ? 'error' : $level eq 'warn' ? 'warn' : 'info';
-                        Slim::Utils::Log::logger('plugin.yandex')->$m("Ynison[new] $msg");
-                    },
+                    logger    => Plugins::yandex::Ynison::Log::plugin_logger(),
                     scheduler => $f{scheduler},
                 );
             };

@@ -38,6 +38,7 @@ use Slim::Utils::Prefs;
 
 use Plugins::yandex::Ynison::Client ();
 use Plugins::yandex::Ynison::Constants ();
+use Plugins::yandex::Ynison::Log ();
 use Plugins::yandex::Ynison::Message ();
 
 my $C = 'Plugins::yandex::Ynison::Constants';
@@ -86,18 +87,10 @@ sub new {
         convergence => 1,                                   # probe the redirector when lonely
         get_volume => sub { ($player->volume || 0) / 100 },
         on_state => sub { $self->_on_client_state($_[0]) },
-        on_event => sub {                                   # the client's only log channel: surface it
-            my ($level, $msg) = @_;
-            my $m = $level eq 'error' ? 'error' : $level eq 'warn' ? 'warn' : 'info';
-            Slim::Utils::Log::logger('plugin.yandex')->$m("Ynison[new] $msg");
-        },
+        on_event => Plugins::yandex::Ynison::Log::plugin_logger(),   # the client's only log channel: surface it
         on_reclaim => sub { $self->update_state; $self->{_client}->set_active_device($device_id) },
         transport_factory => $o{transport_factory},
-        logger => sub {                                     # Transport/_log passthrough: surface in server.log
-            my ($level, $msg) = @_;
-            my $m = $level eq 'error' ? 'error' : $level eq 'warn' ? 'warn' : 'info';
-            Slim::Utils::Log::logger('plugin.yandex')->$m("Ynison[new] $msg");
-        },
+        logger => Plugins::yandex::Ynison::Log::plugin_logger(),     # Transport/_log passthrough: surface in server.log
         scheduler => $api, clock => $clock,
     );
     $self->{scheduler_hook} = $api;
@@ -433,12 +426,14 @@ sub debug_snapshot {
     };
 }
 
-sub _log {
-    my ($self, $level, $msg) = @_;
-    my $m = $level eq 'error' ? 'error' : $level eq 'warn' ? 'warn' : 'info';
-    if (my $l = $self->{logger}) { $l->($m, $msg); return }   # test override
-    Slim::Utils::Log::logger('plugin.yandex')->$m("Ynison[new] $msg");
-    return;
+{
+    my $FALLBACK = Plugins::yandex::Ynison::Log::plugin_logger();
+    sub _log {
+        my ($self, $level, $msg) = @_;
+        if (my $l = $self->{logger}) { $l->(Plugins::yandex::Ynison::Log::method_for($level), $msg); return }   # test override
+        $FALLBACK->($level, $msg);
+        return;
+    }
 }
 
 1;
