@@ -86,16 +86,6 @@ sub progress_ms {
     return Plugins::yandex::Ynison::Message::clamp_progress($p, $b->{duration_ms});
 }
 
-sub own_volume {
-    my ($s) = @_;
-    for my $d (@{ $s->{devices} }) {
-        next unless ($d->{info}{device_id} // '') eq $s->{device_id};
-        my $v = $d->{volume_info}{volume};
-        return defined $v && $v =~ /^[\d.]+$/ ? 0 + $v : undef;
-    }
-    return undef;
-}
-
 # note_status_sent($progress_ms, $duration_ms, $paused): the sender reports a
 # successful update_playing_status; it anchors the dedup baseline and leaves a
 # watermark for the zero-version echo.

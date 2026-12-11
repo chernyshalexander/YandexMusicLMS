@@ -37,7 +37,7 @@ use constant {
     DEVICE_TYPE_WEB     => 'WEB',    # DeviceType.WEB as protobuf-JSON (enum names)
     DEVICE_TYPE_WEB_NUM => 1,        # DeviceType.WEB in the Sec-WebSocket-Protocol header (numbers)
     APP_NAME            => 'yandex-music-lms',
-    APP_VERSION         => '0.797',  # keep equal to <version> in install.xml
+    APP_VERSION         => '0.7972',  # keep equal to <version> in install.xml (wiring.t checks it)
     VOLUME_GRANULARITY  => 100,
 
     INTERCEPT_NONE    => 'DO_NOT_INTERCEPT_BY_DEFAULT',
@@ -49,7 +49,6 @@ use constant {
     RETRYABLE_GRPC_CODES  => { 8 => 1, 10 => 1, 14 => 1 },
     RECONNECT_ERROR_CODES => { '300100001' => 1, '300100002' => 1 },
 
-    STRICT_SEND_WAIT        => 5,
     STATUS_DEDUP_WINDOW_MS  => 2000,
     ECHO_WATERMARK_WINDOW_S => 2,
     ECHO_WATERMARKS_MAX     => 8,
@@ -68,7 +67,6 @@ use constant {
     RECLAIM_DELAY   => 0.3,
     CONV_QUIET_S        => 600,  # no frames and no online peers this long: the session looks lonely
     CONV_PROBE_EVERY_S  => 600,  # at most one convergence probe per this interval
-    STATUS_TICK     => 5,
     VOLUME_DEBOUNCE => 0.2,
     QUEUE_WINDOW    => 200,
 
