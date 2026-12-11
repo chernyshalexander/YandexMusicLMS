@@ -1,19 +1,19 @@
-package Plugins::yandex::Ynison::GrpcTransport;
+package Plugins::yandex::Ynison::Grpc::Transport;
 
 =encoding utf8
 
 =head1 NAME
 
-Plugins::yandex::Ynison::GrpcTransport - non-blocking native-gRPC transport of the Ynison engine
+Plugins::yandex::Ynison::Grpc::Transport - non-blocking native-gRPC transport of the Ynison engine
 
 =head1 DESCRIPTION
 
-A drop-in replacement for L<Plugins::yandex::Ynison::Transport>: the same
+A drop-in replacement for L<Plugins::yandex::Ynison::WS::Transport>: the same
 constructor and surface (C<new(logger, scheduler)>, C<open(...)>, C<is_open>,
 C<send_text($json)>, C<set_heartbeat>, C<set_ping_timeout>, C<close>,
 C<fetch_redirect>), but the wire is a native gRPC stream instead of
 WebSocket. JSON in, JSON out - the protobuf, HPACK, HTTP/2 and gRPC framing
-happen inside (Grpc/Proto, Grpc/HPack, Grpc/H2, Grpc/GrpcFraming), so
+happen inside (Grpc/Proto, Grpc/HPack, Grpc/H2, Grpc/Framing), so
 Ynison::Client runs unchanged when the C<ynison_transport> pref says C<grpc>.
 
 =head2 The two phases
@@ -98,30 +98,31 @@ queued bytes, for the same reason.
 
 =back
 
-The heartbeat is an h2 PING per tick, but - unlike Transport::_hb_tick - it is
-not a liveness probe: the Ynison front never ACKs an HTTP/2 PING (verified
-live 2026-12-10 against both the redirector and the state host), and an idle
-state channel is silent by design. The pong wait of the WS transport would
-therefore kill healthy quiet sessions ("no pong within 30s", a reconnect every
-1-2 minutes - the logged bug). Dead and half-open links are detected by the
-TCP keepalive armed after the connect instead (probe after 30 s, 10 s apart,
-3 misses), so the always-armed read watcher receives the kernel's error;
-application traffic, write failures, GOAWAY and stream resets remain the other
-death signals. Connection: a NON-BLOCKING dial with ALPN h2 - async DNS
-(Slim::Networking::Async::DNS), then Slim::Networking::Async::Socket::HTTPS
-created with Blocking => 0, with one write watcher polling connected() until
-the TCP/TLS handshake completes (the _async_connect pattern of
-Slim::Networking::Async), a WS_CONNECT_TIMEOUT dial deadline, and a named
-failure when the negotiated ALPN protocol is not h2. An earlier
-IO::Socket::SSL->new(Timeout) dial blocked the single-threaded LMS event
-loop for the whole DNS+TCP+TLS sequence and stalled player output (the
-"stutter" regression). After the dial: non-blocking I/O through
-Slim::Networking::IO::Select with the Transport write-queue discipline
-(EAGAIN tolerance, per-job delivery timeout).
+The heartbeat is an h2 PING per tick, but - unlike
+WS::Transport::_hb_tick - it is not a liveness probe: the Ynison front never
+ACKs an HTTP/2 PING (verified live 2026-12-10 against both the redirector and
+the state host), and an idle state channel is silent by design. The pong wait
+of the WS transport would therefore kill healthy quiet sessions ("no pong
+within 30s", a reconnect every 1-2 minutes - the logged bug). Dead and
+half-open links are detected by the TCP keepalive armed after the connect
+instead (probe after 30 s, 10 s apart, 3 misses), so the always-armed read
+watcher receives the kernel's error; application traffic, write failures,
+GOAWAY and stream resets remain the other death signals. Connection: a
+NON-BLOCKING dial with ALPN h2 - async DNS (Slim::Networking::Async::DNS),
+then Slim::Networking::Async::Socket::HTTPS created with Blocking => 0, with
+one write watcher polling connected() until the TCP/TLS handshake completes
+(the _async_connect pattern of Slim::Networking::Async), a WS_CONNECT_TIMEOUT
+dial deadline, and a named failure when the negotiated ALPN protocol is not
+h2. An earlier IO::Socket::SSL->new(Timeout) dial blocked the single-threaded
+LMS event loop for the whole DNS+TCP+TLS sequence and stalled player output
+(the "stutter" regression). After the dial: non-blocking I/O through
+Slim::Networking::IO::Select with the shared TransportBase write-queue
+discipline (EAGAIN tolerance, per-job delivery timeout).
 
 =cut
 
-# A drop-in replacement for Ynison::Transport: same constructor and surface,
+# A drop-in replacement for the WS Transport (Ynison::WS::Transport): same
+# constructor and surface,
 # but the wire is a native gRPC stream. JSON in, JSON out - protobuf, HPACK,
 # HTTP/2 and gRPC framing happen inside. The redirector is a unary POST to
 # GRPC_REDIRECT_HOST; the state channel is one long-lived POST stream with
@@ -137,12 +138,14 @@ Slim::Networking::IO::Select with the Transport write-queue discipline
 use strict;
 use warnings;
 
+use base qw(Plugins::yandex::Ynison::TransportBase);
+
 use JSON::XS::VersionOneAndTwo ();
 use MIME::Base64 ();
 use Slim::Networking::IO::Select ();
 
 use Plugins::yandex::Ynison::Constants ();
-use Plugins::yandex::Ynison::Grpc::GrpcFraming ();
+use Plugins::yandex::Ynison::Grpc::Framing ();
 use Plugins::yandex::Ynison::Grpc::H2 ();
 use Plugins::yandex::Ynison::Grpc::HPack ();
 use Plugins::yandex::Ynison::Grpc::Proto ();
@@ -153,49 +156,18 @@ my $SCHEMA = Plugins::yandex::Ynison::Grpc::Schema::MESSAGES();
 
 sub new {
     my ($class, %o) = @_;
-    return bless {
-        logger    => $o{logger} // sub { },
-        scheduler => $o{scheduler},
-        handlers  => {},
-        headers   => [],
-        conn      => undef,
-        socket    => undef,
-        test_sock => undef,
-        h2        => undef,
-        stream_id => undef,
-        unary     => 0,
-        unary_finish => undef,
-        unary_msg => undef,
-        grpc_buf  => '',
-        write_q   => [],
-        awaiting_settings => 0,      # the bootstrap holds the request until then
-        bootstrap_timer  => undef,   # the SETTINGS deadline handle
-        heartbeat => undef,          # scheduler handle
-        hb_sec    => 0,
-        pong_sec  => Plugins::yandex::Ynison::Constants::WS_PING_TIMEOUT_DEFAULT(),
-        open      => 0,
-        closed    => 0,
-        last_rx   => undef,
-        write_armed => 0,            # one write watcher at a time (see _arm_write)
-        dial_timer  => undef,        # the non-blocking dial deadline handle
-    }, $class;
-}
-
-sub _log { my ($self, $level, $msg) = @_; $self->{logger}->($level, $msg); return }
-
-sub is_open { $_[0]->{open} ? 1 : 0 }
-
-# Slim::Networking::IO::Select::addWrite creates a NEW EV watcher on every
-# call and removeWrite stops only the LAST one. A second addWrite while a
-# watcher is already armed leaks it on an always-writable fd - and a leaked
-# level-triggered WRITE watcher spins the event loop at 100% CPU for as long
-# as the socket lives. Arm once; clear the flag wherever removeWrite happens.
-sub _arm_write {
-    my ($self) = @_;
-    return if $self->{write_armed};
-    $self->{write_armed} = 1;
-    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) });
-    return;
+    my $self = $class->SUPER::new(%o);
+    $self->{h2}        = undef;
+    $self->{stream_id} = undef;
+    $self->{unary}     = 0;
+    $self->{unary_finish} = undef;
+    $self->{unary_msg} = undef;
+    $self->{grpc_buf}  = '';
+    $self->{awaiting_settings} = 0;      # the bootstrap holds the request until then
+    $self->{bootstrap_timer}  = undef;   # the SETTINGS deadline handle
+    $self->{last_rx}   = undef;
+    $self->{dial_timer}  = undef;        # the non-blocking dial deadline handle
+    return $self;
 }
 
 # open(host =>, path =>, port =>, https =>, headers => [[name, value], ...],
@@ -366,7 +338,7 @@ sub _send_request {
     return $self->_fail("h2 HEADERS failed: $hs->{error}") unless $hs->{ok};
     if ($self->{unary}) {    # the redirect body: one empty RedirectRequest
         my $ds = $c->send_data($self->{stream_id},
-            Plugins::yandex::Ynison::Grpc::GrpcFraming::encode_message(''), 1);
+            Plugins::yandex::Ynison::Grpc::Framing::encode_message(''), 1);
         return $self->_fail("h2 DATA failed: $ds->{error}") unless $ds->{ok};
     }
     $self->_queue_write;
@@ -449,16 +421,6 @@ sub _authority {
     return "$self->{conn}{host}:$self->{conn}{port}";
 }
 
-sub _fail {    # on_error($reason, $status) parity with the WS transport
-    my ($self, $reason, $status) = @_;
-    return if $self->{closed};
-    $self->{closed} = 1;
-    $self->_teardown;
-    my $cb = $self->{handlers}{on_error};
-    $cb->($self, $reason, $status) if $cb;
-    return;
-}
-
 # GOAWAY, h2 connection errors, stream resets and gRPC error trailers close
 # the channel like a vanished WS peer: on_close(1006, reason).
 sub _fail_close {
@@ -471,55 +433,23 @@ sub _fail_close {
     return;
 }
 
-sub _teardown {
+# Subclass hooks of TransportBase -------------------------------------------
+
+# The gRPC transport tears down its bootstrap/dial deadlines and the h2
+# engine; the socket and write queue are the base's business.
+sub _teardown_extra {
     my ($self) = @_;
-    $self->{open} = 0;
-    if (my $h = $self->{heartbeat}) {
-        $self->{scheduler}{kill}->($h) if $self->{scheduler};
-        $self->{heartbeat} = undef;
-    }
     if (my $h = delete $self->{bootstrap_timer}) {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
     if (my $h = delete $self->{dial_timer}) {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
-    if (my $fh = delete $self->{socket}) {
-        Slim::Networking::IO::Select::removeRead($fh);
-        Slim::Networking::IO::Select::removeWrite($fh);
-        eval { $fh->close } if $fh->can('close');
-    }
     $self->{h2}        = undef;
-    $self->{test_sock} = undef;
-    $self->{write_q}   = [];
     $self->{grpc_buf}  = '';
-    $self->{write_armed} = 0;
     $self->{awaiting_settings} = 0;
     return;
 }
-
-# close(): local close; on_close is deliberately not fired — the client knows
-# about its own close, and a callback here would feed the reconnect loop.
-sub close {
-    my ($self) = @_;
-    $self->{closed} = 1;
-    $self->_teardown;
-    return;
-}
-
-# set_heartbeat($seconds): an h2 PING every $seconds while open.
-sub set_heartbeat {
-    my ($self, $sec) = @_;
-    if (my $h = delete $self->{heartbeat}) {
-        $self->{scheduler}{kill}->($h) if $self->{scheduler};
-    }
-    return unless $sec && $sec > 0 && $self->{scheduler};
-    $self->{hb_sec} = $sec;
-    $self->{heartbeat} = $self->{scheduler}{set}->($sec, sub { $self->_hb_tick }) if $self->{open};
-    return;
-}
-
-sub set_ping_timeout { $_[0]->{pong_sec} = $_[1] if $_[1] && $_[1] > 0; return }
 
 # Heartbeat: an h2 PING per tick keeps the NAT mapping warm and exercises the
 # write path. It is NOT a liveness probe: the Ynison front never ACKs an
@@ -529,15 +459,12 @@ sub set_ping_timeout { $_[0]->{pong_sec} = $_[1] if $_[1] && $_[1] > 0; return }
 # therefore fired on every quiet session ("no pong within 30s", a reconnect
 # every 1-2 minutes - the logged bug). Dead and half-open links are detected
 # by the TCP keepalive armed in _on_connect: the kernel probes an idle socket
-# and the read path receives the resulting error.
-sub _hb_tick {
+# and the read path receives the resulting error. The base's _hb_liveness
+# no-op is inherited as-is.
+sub _hb_log {
     my ($self) = @_;
-    return unless $self->{open};
-    $self->send_ping;
-    $self->_log('info', sprintf('heartbeat: ping sent; last inbound frame %s s ago (the front does not ACK h2 PING)',
-        defined $self->{last_rx} ? int(time() - $self->{last_rx}) : -1));
-    $self->{heartbeat} = $self->{scheduler}{set}->($self->{hb_sec}, sub { $self->_hb_tick });
-    return;
+    return sprintf('heartbeat: ping sent; last inbound frame %s s ago (the front does not ACK h2 PING)',
+        defined $self->{last_rx} ? int(time() - $self->{last_rx}) : -1);
 }
 
 # TCP keepalive tuned for a prompt death detection: probe after 30 s of
@@ -595,7 +522,7 @@ sub send_text {
         return 0;
     }
     my $st = $self->{h2}->send_data($self->{stream_id},
-        Plugins::yandex::Ynison::Grpc::GrpcFraming::encode_message($proto), 0);
+        Plugins::yandex::Ynison::Grpc::Framing::encode_message($proto), 0);
     if (!$st->{ok}) {
         $self->_log('warn', "send_text: h2 refused the DATA: $st->{error}");
         return 0;
@@ -616,56 +543,17 @@ sub _queue_write {
     return;
 }
 
-sub _on_writable {
-    my ($self, $fh) = @_;
-    return unless @{ $self->{write_q} };
-    my $job  = $self->{write_q}[0];
-    my $data = $job->{data};
-
-    if (time() - $job->{sent_at} > $C->WS_CONNECT_TIMEOUT()) {
-        # The WS transport would drop the oldest frame here; h2 bytes cannot
-        # be dropped mid-stream, so a stalled flush fails the connection.
-        $self->_log('warn', 'frame delivery timeout: the h2 byte stream cannot spare its bytes');
-        $self->_fail('frame delivery timeout');
-        return;
-    }
-    my $n = $fh->syswrite($data);
-    if (!defined $n) {
-        $self->_log('info', sprintf('write: %s (queued %d)', $!, scalar @{ $self->{write_q} }))
-            if $!{EAGAIN} || $!{EWOULDBLOCK};
-        return if $!{EAGAIN} || $!{EWOULDBLOCK};
-        $self->_fail("write error: $!");
-        return;
-    }
-    if ($n == length $data) {
-        shift @{ $self->{write_q} };
-        unless (@{ $self->{write_q} }) {
-            Slim::Networking::IO::Select::removeWrite($fh);
-            $self->{write_armed} = 0;
-        }
-    }
-    else {
-        $job->{data} = substr($data, $n);              # partial write: keep going,
-    }                                                  # the delivery timeout protects us
-    return;
+# A stalled flush on an h2 byte stream fails the connection: the WS transport
+# would drop the oldest frame here, but h2 bytes cannot be dropped mid-stream
+# (a hole corrupts the framing for everything that follows).
+sub _delivery_timeout {
+    my ($self) = @_;
+    $self->_log('warn', 'frame delivery timeout: the h2 byte stream cannot spare its bytes');
+    return $self->_fail('frame delivery timeout');
 }
 
-sub _on_readable {
-    my ($self, $fh) = @_;
-    # method call: the fake sockets in tests are not IO::Handles
-    my $n = $fh->sysread(my $buf, 65_536);
-    if (!defined $n) {
-        return if $!{EAGAIN} || $!{EWOULDBLOCK};
-        $self->_fail("read error: $!");
-        return;
-    }
-    if ($n == 0) {
-        my $cb = $self->{handlers}{on_close};
-        $self->{closed} = 1;
-        $self->_teardown;
-        $cb->($self, 1006, 'connection EOF') if $cb;
-        return;
-    }
+sub _on_inbound {
+    my ($self, $buf) = @_;
     $self->{last_rx} = time();
     while (1) {    # the bootstrap pause may split a flight: after the request
                    # opens on the settings event, resume the buffered rest
@@ -743,7 +631,7 @@ sub _on_headers {
 sub _on_data {
     my ($self, $ev) = @_;
     $self->{grpc_buf} .= $ev->{data};
-    my @msgs = eval { Plugins::yandex::Ynison::Grpc::GrpcFraming::parse_messages(\$self->{grpc_buf}) };
+    my @msgs = eval { Plugins::yandex::Ynison::Grpc::Framing::parse_messages(\$self->{grpc_buf}) };
     if ($@) {
         $self->_log('warn', 'grpc: frame parse failed (a compressed message?)');
         return;
@@ -770,7 +658,7 @@ sub _on_grpc_message {
 
 sub _on_trailers {
     my ($self, $list) = @_;
-    my $st = Plugins::yandex::Ynison::Grpc::GrpcFraming::trailer_status($list);
+    my $st = Plugins::yandex::Ynison::Grpc::Framing::trailer_status($list);
     if ($self->{unary}) {
         my $finish = delete $self->{unary_finish};
         $self->close;
@@ -811,7 +699,7 @@ sub _on_trailers {
         # until the pong timeout.
         return $self->_fail_close(1006, 'stream ended by healthy trailers');
     }
-    my $err = Plugins::yandex::Ynison::Grpc::GrpcFraming::gateway_error($list);
+    my $err = Plugins::yandex::Ynison::Grpc::Framing::gateway_error($list);
     my $reason = "grpc status $st->{code}" . (length $st->{message} ? ": $st->{message}" : '');
     my $cb = $self->{handlers}{on_text};
     $cb->($self, $err) if $cb && $err;      # the Client's reconnect policy consumes the JSON...

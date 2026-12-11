@@ -394,10 +394,10 @@ sub _start_ynison_for_player {
         # Client._factory_transport passes logger => sub {} (commit 8aece25
         # lesson), so without it every GrpcTransport diagnostic would be lost.
         if (($prefs->get('ynison_transport') || 'ws') eq 'grpc') {
-            require Plugins::yandex::Ynison::GrpcTransport;
+            require Plugins::yandex::Ynison::Grpc::Transport;
             $opts{transport_factory} = sub {
                 my (%f) = @_;
-                return Plugins::yandex::Ynison::GrpcTransport->new(
+                return Plugins::yandex::Ynison::Grpc::Transport->new(
                     logger => sub {
                         my ($level, $msg) = @_;
                         my $m = $level eq 'error' ? 'error' : $level eq 'warn' ? 'warn' : 'info';

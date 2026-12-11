@@ -1,19 +1,21 @@
-package Plugins::yandex::Ynison::Transport;
+package Plugins::yandex::Ynison::WS::Transport;
 
 =encoding utf8
 
 =head1 NAME
 
-Plugins::yandex::Ynison::Transport - non-blocking WebSocket client of the Ynison engine
+Plugins::yandex::Ynison::WS::Transport - non-blocking WebSocket client of the Ynison engine
 
 =head1 DESCRIPTION
 
-The only Slim-aware module of the client: a non-blocking WebSocket over
-Slim::Networking::Async with the WSFraming codec, a write queue, an optional
-heartbeat through the injected scheduler, and fetch_one() for the
-redirector's one-message sessions. Carries the lessons of the live LMS runs:
-L2 (the 101 and the first frames may ride in one TCP chunk), L4 (timers go
-through the injected scheduler with the canonical Slim signature), L13 (no
+A non-blocking WebSocket over Slim::Networking::Async with the WSFraming
+codec, a write queue, an optional heartbeat through the injected scheduler,
+and fetch_one() for the redirector's one-message sessions. The transport
+common ground (write queue, read loop, heartbeat re-arm, teardown) lives in
+L<Plugins::yandex::Ynison::TransportBase>; this file adds the WS handshake,
+the framing and the pong-wait liveness. Carries the lessons of the live LMS
+runs: L2 (the 101 and the first frames may ride in one TCP chunk), L4 (timers
+go through the injected scheduler with the canonical Slim signature), L13 (no
 frame is lost right after the handshake) and L14 (frame size caps).
 
 =head1 EVENTS
@@ -28,20 +30,23 @@ here would feed the reconnect loop.
 
 =cut
 
-# The only Slim-aware module of the client: a non-blocking WebSocket over
-# Slim::Networking::Async with the WSFraming codec, a write queue, an optional
-# heartbeat through the injected scheduler, and fetch_one() for the
-# redirector's one-message sessions.
+# A non-blocking WebSocket over Slim::Networking::Async with the WSFraming
+# codec, a write queue, an optional heartbeat through the injected scheduler,
+# and fetch_one() for the redirector's one-message sessions. The shared
+# skeleton comes from TransportBase.
 
 use strict;
 use warnings;
+
+use base qw(Plugins::yandex::Ynison::TransportBase);
 
 use JSON::XS::VersionOneAndTwo ();
 use Slim::Networking::Async ();
 use Slim::Networking::IO::Select ();
 
 use Plugins::yandex::Ynison::Constants ();
-use Plugins::yandex::Ynison::WSFraming ();
+use Plugins::yandex::Ynison::WS::Framing ();
+use Plugins::yandex::Ynison::WS::Framing::Decoder ();
 use Plugins::yandex::Ynison::Message ();
 
 my $C = 'Plugins::yandex::Ynison::Constants';
@@ -50,7 +55,7 @@ my $C = 'Plugins::yandex::Ynison::Constants';
 # ("Default to an HTTP socket..."), even with https => 1 — TLS needs a
 # subclass overriding new_socket (the legacy Ynison.pm did the same).
 {
-    package Plugins::yandex::Ynison::Transport::Async;
+    package Plugins::yandex::Ynison::WS::Transport::Async;
     use base qw(Slim::Networking::Async);
 
     sub new_socket {
@@ -65,42 +70,13 @@ my $C = 'Plugins::yandex::Ynison::Constants';
 
 sub new {
     my ($class, %o) = @_;
-    return bless {
-        logger    => $o{logger} // sub { },
-        scheduler => $o{scheduler},
-        handlers  => {},
-        headers   => [],
-        socket    => undef,
-        async     => undef,
-        read_buf  => '',
-        write_q   => [],
-        decoder   => Plugins::yandex::Ynison::WSFraming::Decoder->new,
-        heartbeat => undef,          # scheduler handle
-        hb_sec    => 0,
-        pong_wait => undef,          # liveness timer handle
-        pong_sec  => Plugins::yandex::Ynison::Constants::WS_PING_TIMEOUT_DEFAULT(),
-        open      => 0,
-        closed    => 0,
-        write_armed => 0,            # one write watcher at a time (see _arm_write)
-    }, $class;
+    my $self = $class->SUPER::new(%o);
+    $self->{async}     = undef;
+    $self->{read_buf}  = '';
+    $self->{decoder}   = Plugins::yandex::Ynison::WS::Framing::Decoder->new;
+    $self->{pong_wait} = undef;          # liveness timer handle
+    return $self;
 }
-
-sub _log { my ($self, $level, $msg) = @_; $self->{logger}->($level, $msg); return }
-
-# Slim::Networking::IO::Select::addWrite creates a NEW EV watcher on every
-# call and removeWrite stops only the LAST one. A second addWrite while a
-# watcher is already armed leaks it on an always-writable fd - and a leaked
-# level-triggered WRITE watcher spins the event loop at 100% CPU for as long
-# as the socket lives. Arm once; clear the flag wherever removeWrite happens.
-sub _arm_write {
-    my ($self) = @_;
-    return if $self->{write_armed};
-    $self->{write_armed} = 1;
-    Slim::Networking::IO::Select::addWrite($self->{socket}, sub { $self->_on_writable(@_) });
-    return;
-}
-
-sub is_open { $_[0]->{open} ? 1 : 0 }
 
 # open(host =>, path =>, port =>, https =>, headers => [[name, value], ...],
 #      on_open =>, on_text =>, on_close =>, on_error => [, socket => $fh for tests])
@@ -111,7 +87,7 @@ sub open {
     $self->{conn}     = { host => $o{host}, path => $o{path}, port => $o{port} // $C->YNISON_PORT(), https => $o{https} // 1 };
     $self->{test_sock} = $o{socket};
 
-    my $async = Plugins::yandex::Ynison::Transport::Async->new();
+    my $async = Plugins::yandex::Ynison::WS::Transport::Async->new();
     $self->{async} = $async;
     unless ($self->{test_sock}) {
         eval {
@@ -145,7 +121,7 @@ sub _on_connect {
     $self->{read_buf}   = '';
     $self->{write_q}    = [];
     $self->{write_armed} = 0;
-    $self->{decoder}    = Plugins::yandex::Ynison::WSFraming::Decoder->new;
+    $self->{decoder}    = Plugins::yandex::Ynison::WS::Framing::Decoder->new;
     $self->{closed}     = 0;
 
     unshift @{ $self->{write_q} }, {
@@ -163,71 +139,31 @@ sub _on_connect {
     return;
 }
 
-sub _fail {
-    my ($self, $reason, $status) = @_;
-    return if $self->{closed};
-    $self->{closed} = 1;
-    $self->_teardown;
-    my $cb = $self->{handlers}{on_error};
-    $cb->($self, $reason, $status) if $cb;
-    return;
-}
+# Subclass hooks of TransportBase -------------------------------------------
 
-sub _teardown {
+# The WS transport tears down the pong wait and the Slim::Networking::Async
+# handle; the socket and write queue are the base's business.
+sub _teardown_extra {
     my ($self) = @_;
-    $self->{open} = 0;
-    if (my $h = $self->{heartbeat}) {
-        $self->{scheduler}{kill}->($h) if $self->{scheduler};
-        $self->{heartbeat} = undef;
-    }
     if (my $h = delete $self->{pong_wait}) {
         $self->{scheduler}{kill}->($h) if $self->{scheduler};
     }
-    if (my $fh = delete $self->{socket}) {
-        Slim::Networking::IO::Select::removeRead($fh);
-        Slim::Networking::IO::Select::removeWrite($fh);
-        eval { $fh->close } if $fh->can('close');
-    }
-    $self->{async}       = undef;
-    $self->{test_sock}   = undef;
-    $self->{write_q}     = [];
-    $self->{write_armed} = 0;
+    $self->{async} = undef;
     return;
 }
 
-# close(): local close; on_close is deliberately not fired — the client knows
-# about its own close, and a callback here would feed the reconnect loop.
-sub close {
+sub _hb_log {
     my ($self) = @_;
-    $self->{closed} = 1;
-    $self->_teardown;
-    return;
-}
-
-# set_heartbeat($seconds): a WS ping every $seconds while open.
-sub set_heartbeat {
-    my ($self, $sec) = @_;
-    if (my $h = delete $self->{heartbeat}) {
-        $self->{scheduler}{kill}->($h) if $self->{scheduler};
-    }
-    return unless $sec && $sec > 0 && $self->{scheduler};
-    $self->{hb_sec} = $sec;
-    $self->{heartbeat} = $self->{scheduler}{set}->($sec, sub { $self->_hb_tick }) if $self->{open};
-    return;
-}
-
-sub set_ping_timeout { $_[0]->{pong_sec} = $_[1] if $_[1] && $_[1] > 0; return }
-
-sub _hb_tick {
-    my ($self) = @_;
-    return unless $self->{open};
-    $self->send_ping;
-    $self->_log('info', sprintf('heartbeat: ping sent; last inbound frame %s s ago; pong_sec=%s sched=%s',
+    return sprintf('heartbeat: ping sent; last inbound frame %s s ago; pong_sec=%s sched=%s',
         defined $self->{last_rx} ? int(time() - $self->{last_rx}) : -1,
         defined $self->{pong_sec} ? $self->{pong_sec} : 'UNDEF',
-        $self->{scheduler} ? 'yes' : 'NO'));
-    # Liveness: a ping must be answered (pong or any frame) within pong_sec,
-    # or the channel is half-open and the server already dropped us (plan 3.1).
+        $self->{scheduler} ? 'yes' : 'NO');
+}
+
+# Liveness: a ping must be answered (pong or any frame) within pong_sec,
+# or the channel is half-open and the server already dropped us (plan 3.1).
+sub _hb_liveness {
+    my ($self) = @_;
     if (my $s = $self->{scheduler}) {
         $self->{pong_wait} = $s->{set}->($self->{pong_sec}, sub {
             $self->_log('info', 'liveness timer fired; open=' . ($self->{open} ? 1 : 0));
@@ -235,9 +171,26 @@ sub _hb_tick {
             $self->_fail('no pong within ' . $self->{pong_sec} . 's');
         });
     }
-    $self->{heartbeat} = $self->{scheduler}{set}->($self->{hb_sec}, sub { $self->_hb_tick });
     return;
 }
+
+# A stalled flush on a WS stream drops the oldest frame: single JSON messages
+# are independent, a lost one costs one update and the next frame carries on.
+sub _delivery_timeout {
+    my ($self) = @_;
+    shift @{ $self->{write_q} };
+    $self->_log('warn', 'frame delivery timeout, dropped');
+    return;
+}
+
+sub _on_inbound {
+    my ($self, $buf) = @_;
+    $self->{read_buf} .= $buf;
+    $self->_pump_frames;
+    return;
+}
+
+# --- inbound framing --------------------------------------------------------
 
 sub _alive {
     my ($self) = @_;
@@ -257,7 +210,7 @@ sub send_text {
         $self->_log('warn', 'outgoing frame above MAX_FRAME_SIZE_OUT, refused');
         return 0;
     }
-    my $frame = Plugins::yandex::Ynison::WSFraming::encode_text($json);
+    my $frame = Plugins::yandex::Ynison::WS::Framing::encode_text($json);
     if (@{ $self->{write_q} } >= $C->MAX_WRITE_QUEUE()) {
         shift @{ $self->{write_q} };
         $self->_log('warn', 'write queue overflow, dropped the oldest frame');
@@ -267,8 +220,8 @@ sub send_text {
     return 1;
 }
 
-sub send_ping { $_[0]->_queue_ctrl(Plugins::yandex::Ynison::WSFraming::encode_ping()) }
-sub send_pong { $_[0]->_queue_ctrl(Plugins::yandex::Ynison::WSFraming::encode_pong()) }
+sub send_ping { $_[0]->_queue_ctrl(Plugins::yandex::Ynison::WS::Framing::encode_ping()) }
+sub send_pong { $_[0]->_queue_ctrl(Plugins::yandex::Ynison::WS::Framing::encode_pong()) }
 
 sub _queue_ctrl {
     my ($self, $frame) = @_;
@@ -278,38 +231,6 @@ sub _queue_ctrl {
     }
     push @{ $self->{write_q} }, { data => $frame, sent_at => time(), attempts => 0 };
     $self->_arm_write;
-    return;
-}
-
-sub _on_writable {
-    my ($self, $fh) = @_;
-    return unless @{ $self->{write_q} };
-    my $job  = $self->{write_q}[0];
-    my $data = $job->{data};
-
-    if (time() - $job->{sent_at} > $C->WS_CONNECT_TIMEOUT()) {
-        shift @{ $self->{write_q} };
-        $self->_log('warn', 'frame delivery timeout, dropped');
-        return;
-    }
-    my $n = $fh->syswrite($data);
-    if (!defined $n) {
-        $self->_log('info', sprintf('write: %s (queued %d)', $!, scalar @{ $self->{write_q} }))
-            if $!{EAGAIN} || $!{EWOULDBLOCK};
-        return if $!{EAGAIN} || $!{EWOULDBLOCK};
-        $self->_fail("write error: $!");
-        return;
-    }
-    if ($n == length $data) {
-        shift @{ $self->{write_q} };
-        unless (@{ $self->{write_q} }) {
-            Slim::Networking::IO::Select::removeWrite($fh);
-            $self->{write_armed} = 0;
-        }
-    }
-    else {
-        $job->{data} = substr($data, $n);              # partial write: keep going,
-    }                                                  # the delivery timeout protects us
     return;
 }
 
@@ -327,7 +248,7 @@ sub _on_handshake {
         return;
     }
     $self->{read_buf} .= $buf;
-    my ($status, $headers, $rest) = Plugins::yandex::Ynison::WSFraming::parse_upgrade($self->{read_buf});
+    my ($status, $headers, $rest) = Plugins::yandex::Ynison::WS::Framing::parse_upgrade($self->{read_buf});
     return unless defined $status;                     # header block incomplete
 
     if ($status != 101) {
@@ -348,27 +269,6 @@ sub _on_handshake {
         if $self->{hb_sec} && $self->{scheduler};
     $self->{handlers}{on_open}->($self) if $self->{handlers}{on_open};
     # The first frames may ride in the same TCP chunk as the 101 (lessons L2, L13).
-    $self->_pump_frames;
-    return;
-}
-
-sub _on_readable {
-    my ($self, $fh) = @_;
-    # method call: the fake sockets in tests are not IO::Handles
-    my $n = $fh->sysread(my $buf, 65_536);
-    if (!defined $n) {
-        return if $!{EAGAIN} || $!{EWOULDBLOCK};
-        $self->_fail("read error: $!");
-        return;
-    }
-    if ($n == 0) {
-        my $cb = $self->{handlers}{on_close};
-        $self->{closed} = 1;
-        $self->_teardown;
-        $cb->($self, 1006, 'connection EOF') if $cb;
-        return;
-    }
-    $self->{read_buf} .= $buf;
     $self->_pump_frames;
     return;
 }

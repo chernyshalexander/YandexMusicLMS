@@ -38,7 +38,7 @@ use Plugins::yandex::Ynison::Constants ();
 use Plugins::yandex::Ynison::Message ();
 use Plugins::yandex::Ynison::State ();
 use Plugins::yandex::Ynison::ReconnectPolicy ();
-use Plugins::yandex::Ynison::Transport ();
+use Plugins::yandex::Ynison::WS::Transport ();
 
 my $C = 'Plugins::yandex::Ynison::Constants';
 
@@ -118,7 +118,7 @@ sub _factory_transport {
     if (my $f = $self->{factory}) {
         return $f->(logger => sub { }, scheduler => $self->{scheduler});
     }
-    return Plugins::yandex::Ynison::Transport->new(logger => $self->{logger}, scheduler => $self->{scheduler});
+    return Plugins::yandex::Ynison::WS::Transport->new(logger => $self->{logger}, scheduler => $self->{scheduler});
 }
 
 sub _headers {

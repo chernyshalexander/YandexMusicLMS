@@ -1,10 +1,10 @@
-package Plugins::yandex::Ynison::Grpc::GrpcFraming;
+package Plugins::yandex::Ynison::Grpc::Framing;
 
 =encoding utf8
 
 =head1 NAME
 
-Plugins::yandex::Ynison::Grpc::GrpcFraming - gRPC message framing and trailer status for the gRPC transport
+Plugins::yandex::Ynison::Grpc::Framing - gRPC message framing and trailer status for the gRPC transport
 
 =head1 DESCRIPTION
 
