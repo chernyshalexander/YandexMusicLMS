@@ -747,6 +747,16 @@ sub _ynison_arm_grace {
     return;
 }
 
+# True when a 'mixer volume' command carries the value we ourselves applied
+# during the last session sync: LMS deferred the command past the flag reset,
+# and the handler must not publish our own echo back to the server.
+sub _ynison_volume_is_echo {
+    my ($ynison, $target) = @_;
+    return 0 unless $ynison && defined $ynison->{last_synced_volume} && defined $target;
+    return 0 unless "$target" =~ /^-?\d+$/;
+    return 0 + $target == $ynison->{last_synced_volume} ? 1 : 0;
+}
+
 sub _ynison_sync_play_pause {
     my ($client, $remote_paused, $ynison, $n) = @_;
     my $is_playing = $client->isPlaying() ? 1 : 0;
@@ -800,10 +810,16 @@ sub _ynison_sync_volume {
         my $new_vol = int($v * 100 + 0.5);
         my $cur_vol = int($client->volume() || 0);
         if (abs($new_vol - $cur_vol) >= 2) {
-            $log->info("YANDEX: f$n: volume - phone says $new_vol, LMS is $cur_vol - applying to LMS");
+            $log->info("YANDEX: f$n: volume - session says $new_vol, LMS is $cur_vol - applying to LMS");
             $ynison->{syncing_from_yandex} = 1;
             $client->execute(['mixer', 'volume', $new_vol]);
             $ynison->{syncing_from_yandex} = 0;
+            # LMS defers commands: by the time the mixer command dispatches,
+            # syncing_from_yandex is already reset, and the 'volume' command
+            # handler would publish this value back - which is exactly the
+            # 90<->92 echo loop of 2026-12-11 08:35-08:37 (~2000 frames).
+            # Remember the value so the handler can recognize its own echo.
+            $ynison->{last_synced_volume} = $new_vol;
         }
         else {
             $log->info("YANDEX: f$n: volume - phone says $new_vol, LMS is $cur_vol - close enough, not applied");
@@ -1062,7 +1078,17 @@ sub playerEventCallback {
 
         if ($ynison && !$ynison->{syncing_from_yandex}) {
             if ($command eq 'volume') {
-                $ynison->send_volume_update();
+                my $target = $request->getRequest(2);
+                # A volume equal to the one we last synced is the echo of our
+                # own apply landing in LMS (the flag is gone by dispatch time):
+                # the server already has it, publishing it back feeds the
+                # 90<->92 oscillation (see _ynison_sync_volume).
+                if (_ynison_volume_is_echo($ynison, $target)) {
+                    $log->info("YANDEX: volume $target is our own synced value - not published back");
+                }
+                else {
+                    $ynison->send_volume_update();
+                }
                 return;
             }
 
