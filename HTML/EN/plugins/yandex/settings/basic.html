@@ -944,28 +944,24 @@ desc="PLUGIN_YANDEX_SHOW_AUDIOBOOKS_IN_COLLECTION_DESC" %]
 [% END %]
 <hr>
 
-[% WRAPPER setting title="PLUGIN_YANDEX_ENABLE_YNISON" desc="PLUGIN_YANDEX_ENABLE_YNISON_DESC" %]
-<div class="prefDesc">
-    <input type="checkbox" name="pref_enable_ynison" id="pref_enable_ynison" [% IF prefs.enable_ynison %]checked[% END
-        %]>
-</div>
-[% END %]
-
-[% WRAPPER setting title="PLUGIN_YANDEX_YNISON_DEBUG" desc="PLUGIN_YANDEX_YNISON_DEBUG_DESCRIPTION" %]
-<div class="prefDesc">
-    <input type="checkbox" name="pref_ynison_debug" id="pref_ynison_debug" [% IF prefs.ynison_debug %]checked[% END
-        %]>
-</div>
-[% END %]
-
-[% WRAPPER setting title="PLUGIN_YANDEX_YNISON_TRANSPORT" desc="PLUGIN_YANDEX_YNISON_TRANSPORT_DESC" %]
+[% WRAPPER setting title="PLUGIN_YANDEX_YNISON" desc="PLUGIN_YANDEX_YNISON_DESC" %]
 <div class="prefDesc">
     <select name="pref_ynison_transport" id="pref_ynison_transport">
+        <option value="disabled" [% IF prefs.ynison_transport == 'disabled' || !prefs.ynison_transport %]selected[% END %]>[% "PLUGIN_YANDEX_YNISON_DISABLED" | string %]</option>
         <option value="ws" [% IF prefs.ynison_transport == 'ws' %]selected[% END %]>ws (WebSocket)</option>
         <option value="grpc" [% IF prefs.ynison_transport == 'grpc' %]selected[% END %]>grpc (native gRPC)</option>
     </select>
 </div>
 [% END %]
+
+<div id="ynison_debug_settings" style="[% IF prefs.ynison_transport == 'disabled' || !prefs.ynison_transport %]display:none;[% END %] margin-left:20px; border-left: 3px solid #ccc; padding-left:15px; margin-bottom:10px;">
+    [% WRAPPER setting title="PLUGIN_YANDEX_YNISON_DEBUG" desc="PLUGIN_YANDEX_YNISON_DEBUG_DESCRIPTION" %]
+    <div class="prefDesc">
+        <input type="checkbox" name="pref_ynison_debug" id="pref_ynison_debug" [% IF prefs.ynison_debug %]checked[% END
+            %]>
+    </div>
+    [% END %]
+</div>
 <script type="text/javascript">
 (function () {
     var toggle  = document.getElementById('pref_show_wave_wizard');
@@ -998,6 +994,20 @@ desc="PLUGIN_YANDEX_SHOW_AUDIOBOOKS_IN_COLLECTION_DESC" %]
                 document.querySelector('input[name="pref_wizard_station_type"][value="activity"]').checked = true;
             }
         });
+    });
+})();
+</script>
+
+<script type="text/javascript">
+(function () {
+    // The debug checkbox only exists while a real Ynison transport is
+    // selected; 'disabled' is the master off switch and hides the row.
+    var transport = document.getElementById('pref_ynison_transport');
+    var debugRow  = document.getElementById('ynison_debug_settings');
+    if (!transport || !debugRow) return;
+
+    transport.addEventListener('change', function () {
+        debugRow.style.display = (this.value === 'disabled') ? 'none' : 'block';
     });
 })();
 </script>

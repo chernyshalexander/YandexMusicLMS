@@ -136,6 +136,9 @@ sub _status_tick {
     $self->{status_timer} = undef;
     my $c = $self->{_client};
     if ($c && $c->is_ready) {
+        # Self-heal the stuck "active with an empty session queue" state even
+        # when no frame arrives to trigger it (the timer runs every 30 s).
+        $self->publish_local_queue;
         my $player = $self->{client};
         my $song = $player->playingSong;
         my $url = $song && $song->track ? $song->track->url : '';
@@ -324,6 +327,109 @@ sub send_volume_update {
     return unless $self->{_client}->is_ready;
     $self->{_client}->set_volume(($self->{client}->volume || 0) / 100);
     return;
+}
+
+# --- self-heal: publish the LMS playlist when the session queue is empty -------
+# When the server names us the active device but its player_queue is empty, the
+# phone (now a remote controller) has nothing to play, pause or skip: a
+# status-only frame can only mirror play/pause, and the LMS playlist stays
+# stuck. The server clears the queue when the previous session goes away
+# (logged 2026-12-11 12:01-12:12: after the restart the phone re-selected
+# SqueezePlay, active=US with track=- idx=-1; only volume worked until the
+# device was re-selected by hand). The active player owns the queue, so
+# republish the LMS playlist - the session then has something to control.
+sub publish_local_queue {
+    my ($self) = @_;
+    my $c = $self->{_client};
+    return 0 unless $c->is_ready;
+    return 0 unless $c->state->is_active;
+
+    # Never overwrite a real queue, whether it is ours or the phone's.
+    my $srv_q = $c->state->player_queue;
+    return 0 if $srv_q && ref $srv_q->{playable_list} eq 'ARRAY' && @{ $srv_q->{playable_list} };
+
+    # A heal attempt per dedup window; the server echo normally makes the
+    # session queue non-empty before the next frame, so this only throttles
+    # the retries of an update the server did not accept.
+    my $now = $self->{clock}->();
+    return 0 if $self->{local_publish_at} && $now - $self->{local_publish_at} < 2;
+
+    my $player = $self->{client};
+    my $song = $player->playingSong or return 0;
+    my $track = $song->track or return 0;
+    my ($cur_id) = ('' . $track->url) =~ m{^yandexmusic://(?:track/)?(\d+)};
+    return 0 unless $cur_id;
+
+    # The LMS playlist in playback order (shufflelist maps playlist positions
+    # to the order the player actually plays), filtered to Yandex tracks.
+    require Slim::Player::Playlist;
+    my $playlist = eval { Slim::Player::Playlist::playList($player) } || [];
+    my $order = eval { Slim::Player::Playlist::shuffleList($player) } || [ 0 .. $#$playlist ];
+    my (@ids, $cur);
+    for my $i (0 .. $#$order) {
+        my $entry = $playlist->[ $order->[$i] ];
+        my $url = !defined $entry ? '' : ref $entry ? eval { $entry->url } : $entry;
+        my ($id) = (defined $url ? $url : '') =~ m{^yandexmusic://(?:track/)?(\d+)};
+        next unless defined $id;
+        push @ids, { playable_id => $id, playable_type => 'TRACK' };
+        $cur = $#ids if $i == ($song->index // -1);
+    }
+    if (!defined $cur) {                       # no shufflelist match: fall back to the id
+        for my $i (0 .. $#ids) {
+            if ($ids[$i]{playable_id} eq $cur_id) { $cur = $i; last }
+        }
+    }
+    return 0 unless @ids && defined $cur;
+
+    # Same 200-item cap as the radio window; a longer LMS playlist keeps a
+    # window around the current item so the published index stays meaningful.
+    my $window = $C->QUEUE_WINDOW();
+    if (@ids > $window) {
+        my $start = $cur - int($window / 2);
+        $start = 0 if $start < 0;
+        $start = @ids - $window if $start > @ids - $window;
+        splice(@ids, 0, $start);
+        $cur -= $start;
+    }
+
+    my $dur_ms = int(($song->duration || 0) * 1000);
+    my $prog_ms = 0;
+    eval { $prog_ms = int((Slim::Player::Source::songTime($player) || 0) * 1000) };
+    $prog_ms = Plugins::yandex::Ynison::Message::clamp_progress($prog_ms, $dur_ms);
+
+    my $version = Plugins::yandex::Ynison::Message::new_version($self->{device_id});
+    my $queue = {
+        current_playable_index => $cur,
+        playable_list          => \@ids,
+        options                => { repeat_mode => 'NONE' },
+        entity_id              => '',
+        entity_type            => 'VARIOUS',
+        entity_context         => 'BASED_ON_ENTITY_BY_DEFAULT',
+        from_optional          => '',
+        version                => $version,
+    };
+    my $state = {
+        status => {
+            progress_ms    => Plugins::yandex::Ynison::Message::i64($prog_ms),
+            duration_ms    => Plugins::yandex::Ynison::Message::i64($dur_ms),
+            paused         => ($player->isPaused || !$player->isPlaying) ? \1 : \0,
+            playback_speed => 1.0,
+            version        => $version,
+        },
+        player_queue => $queue,
+    };
+
+    return 0 unless $c->set_player_state($state);
+
+    $self->{local_publish_at} = $now;
+    # The compat cache must follow, or a later update_state looks the LMS
+    # track up in the stale (empty) list, finds nothing and stays silent.
+    $self->{yandex_queue} = dclone($queue);
+
+    $self->_log('info', sprintf(
+        'publish: local queue %d tracks idx %d (active with an empty session queue)',
+        scalar @ids, $cur));
+    return 1;
 }
 
 # --- skip: publish the neighbour in the playback order --------------------------

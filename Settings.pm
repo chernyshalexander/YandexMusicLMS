@@ -58,7 +58,7 @@ sub page {
 }
 
 sub prefs {
-    return ($prefs, qw(menuLocation translitSearch max_bitrate use_raw_transport remove_duplicates show_chart show_new_releases show_new_playlists show_audiobooks_in_collection show_history show_resume_quick_item progress_save_interval search_podcasts search_waves enable_ynison ynison_debug ynison_transport show_wave_wizard wizard_station_type wizard_cat_diversity wizard_cat_mood wizard_cat_language vibe_wheel_rebuild_on_play dstm_wheel_rebuild aes_backend demux_backend));
+    return ($prefs, qw(menuLocation translitSearch max_bitrate use_raw_transport remove_duplicates show_chart show_new_releases show_new_playlists show_audiobooks_in_collection show_history show_resume_quick_item progress_save_interval search_podcasts search_waves ynison_debug ynison_transport show_wave_wizard wizard_station_type wizard_cat_diversity wizard_cat_mood wizard_cat_language vibe_wheel_rebuild_on_play dstm_wheel_rebuild aes_backend demux_backend));
 }
 
 sub handler {
@@ -506,12 +506,16 @@ sub handler {
 		$params->{pref_show_audiobooks_in_collection}  ||= 0;
 		$params->{pref_search_podcasts}                ||= 0;
 		$params->{pref_search_waves}                   ||= 0;
-		$params->{pref_enable_ynison}                  ||= 0;
 		$params->{pref_ynison_debug}                   ||= 0;
-		# basic.html has a submitting select for this pref, so an ||= default
-		# is save-safe: a submitted value always wins, an absent param (the
-		# form render path) shows the stored choice or ws.
-		$params->{pref_ynison_transport}               ||= 'ws';
+		# basic.html has a submitting select for this pref; whitelist the
+		# values ('disabled' is the master off switch that used to be the
+		# enable_ynison checkbox) instead of trusting the form.
+		$params->{pref_ynison_transport} = 'disabled'
+			unless ($params->{pref_ynison_transport} || '') =~ /^(disabled|ws|grpc)\z/;
+		# With no transport there is nothing to debug: the checkbox is hidden
+		# in the UI and a stale stored flag is cleared here.
+		$params->{pref_ynison_debug} = 0
+			if $params->{pref_ynison_transport} eq 'disabled';
 		$params->{pref_show_wave_wizard}               ||= 0;
 		$params->{pref_wizard_station_type}            //= 'activity';
 		$params->{pref_wizard_cat_diversity}           ||= 0;

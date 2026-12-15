@@ -37,7 +37,7 @@ use constant {
     DEVICE_TYPE_WEB     => 'WEB',    # DeviceType.WEB as protobuf-JSON (enum names)
     DEVICE_TYPE_WEB_NUM => 1,        # DeviceType.WEB in the Sec-WebSocket-Protocol header (numbers)
     APP_NAME            => 'yandex-music-lms',
-    APP_VERSION         => '0.7972',  # keep equal to <version> in install.xml (wiring.t checks it)
+    APP_VERSION         => '0.798',  # keep equal to <version> in install.xml (wiring.t checks it)
     VOLUME_GRANULARITY  => 100,
 
     INTERCEPT_NONE    => 'DO_NOT_INTERCEPT_BY_DEFAULT',

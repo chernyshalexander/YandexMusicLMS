@@ -791,17 +791,17 @@ PLUGIN_YANDEX_SEARCH_WAVES_DESC
 	EN	Show a separate category for Waves (My Vibe) in search results.
 	RU	Показывать отдельную категорию для волн (Моя волна) в результатах поиска.
 
-PLUGIN_YANDEX_ENABLE_YNISON
-	EN	Enable Ynison (Casting, Experimental)
-	RU	Включить поддержку Ynison (Casting, Экспериментально)
+PLUGIN_YANDEX_YNISON
+	EN	Ynison
+	RU	Ynison
 
-PLUGIN_YANDEX_ENABLE_YNISON_DESC
-	EN	Make this player visible in the Yandex Music app for remote control and casting.
-	RU	Сделать этот плеер видимым в приложении Яндекс Музыка для управления и трансляции.
+PLUGIN_YANDEX_YNISON_DESC
+	EN	Transport used to make this player visible in the Yandex Music app for remote control and casting. Disabled turns Ynison off; ws — WebSocket; grpc — native gRPC transport (experimental).
+	RU	Транспорт, через который этот плеер виден в приложении Яндекс Музыка для управления и трансляции. «Отключено» полностью выключает Ynison; ws — WebSocket; grpc — нативный gRPC-транспорт (экспериментально).
 
-PLUGIN_YANDEX_YNISON_SETTINGS
-	EN	Ynison Settings
-	RU	Настройки Ynison
+PLUGIN_YANDEX_YNISON_DISABLED
+	EN	Disabled
+	RU	Отключено
 
 PLUGIN_YANDEX_YNISON_DEBUG
 	EN	Enable Ynison Debug Mode
@@ -810,14 +810,6 @@ PLUGIN_YANDEX_YNISON_DEBUG
 PLUGIN_YANDEX_YNISON_DEBUG_DESCRIPTION
 	EN	Enable detailed logging and extended debugging information for Ynison multi-device sync.
 	RU	Включить подробное логирование и расширенную отладочную информацию для синхронизации Ynison между устройствами.
-
-PLUGIN_YANDEX_YNISON_TRANSPORT
-	EN	Ynison transport
-	RU	Транспорт Ynison
-
-PLUGIN_YANDEX_YNISON_TRANSPORT_DESC
-	EN	ws — WebSocket (default); grpc — native gRPC transport (experimental).
-	RU	ws — WebSocket (по умолчанию); grpc — нативный gRPC-транспорт (экспериментально).
 
 PLUGIN_YANDEX_ACCOUNTS
 	EN	Accounts

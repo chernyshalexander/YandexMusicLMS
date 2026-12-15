@@ -79,7 +79,9 @@ sub initPlugin {
         show_new_releases => 0,
         show_new_playlists => 0,
         show_audiobooks_in_collection => 1,
-        enable_ynison => 0,
+        # The transport pref doubles as Ynison's master switch: 'disabled'
+        # (the default) is what the old enable_ynison checkbox used to do.
+        ynison_transport => 'disabled',
         ynison_debug => 0,
         yandex_wave_presets => [],
         show_wave_wizard     => 1,
@@ -106,9 +108,14 @@ sub initPlugin {
     # Migrate legacy max_bitrate values (64/128/192/320/flac/lossless) to quality categories.
     _migrate_legacy_quality();
 
-    # Keep Ynison creation/cleanup in step with the enable_ynison preference.
-    $prefs->setChange(\&_on_enable_ynison_change, 'enable_ynison');
-    $prefs->setChange(\&_on_ynison_debug_change,  'ynison_debug');
+    # Fold the removed enable_ynison checkbox into ynison_transport. Must run
+    # before the setChange registration below so the migration's set() does
+    # not trigger the (re)build handler during initPlugin.
+    _migrate_ynison_transport();
+
+    # Keep Ynison creation/cleanup in step with the ynison_transport preference.
+    $prefs->setChange(\&_on_ynison_transport_change, 'ynison_transport');
+    $prefs->setChange(\&_on_ynison_debug_change,     'ynison_debug');
 
     # Locate ffmpeg and expose its path to LMS so mp4-based media handling works.
     _register_ffmpeg_path();
@@ -264,6 +271,27 @@ sub _migrate_legacy_quality {
     }
 }
 
+# The old enable_ynison checkbox is now the 'disabled' entry of the
+# ynison_transport select. The checkbox is the only reliable on/off record for
+# existing installs (the select stored 'ws' even while ynison was off), so
+# consult it once and drop the pref. Removed pref => nothing to do, which also
+# makes the migration a no-op on every restart after the first.
+sub _migrate_ynison_transport {
+    my $old_enable = $prefs->get('enable_ynison');
+    return unless defined $old_enable;
+
+    my $transport = $old_enable ? ($prefs->get('ynison_transport') || 'ws') : 'disabled';
+    $prefs->set('ynison_transport', $transport);
+    $prefs->remove('enable_ynison');
+    $log->info("YANDEX: Migrated enable_ynison=$old_enable -> ynison_transport=$transport");
+}
+
+# Ynison runs whenever a real transport is selected; 'disabled' is the master
+# off switch that used to be the enable_ynison checkbox.
+sub _ynison_enabled {
+    return ($prefs->get('ynison_transport') || 'disabled') ne 'disabled';
+}
+
 # Initialize or refresh the Yandex API client for a specific account.
 # The client object is cached in %api_clients and reused while the plugin
 # remains loaded.
@@ -378,7 +406,7 @@ sub _init_api_client {
 sub _start_ynison_for_player {
     my ($player, $userId) = @_;
     return unless $player && $userId;
-    return unless $prefs->get('enable_ynison');
+    return unless _ynison_enabled();
     return $ynison_instances{$player->id()} if exists $ynison_instances{$player->id()};
     return unless exists $api_clients{$userId};
 
@@ -406,6 +434,10 @@ sub _start_ynison_for_player {
         }
         $ynison = Plugins::yandex::Ynison::Adapter->new($player, $token, $uid, %opts);
     }
+    # The Adapter hardcodes debug_mode=0 and the pref change callback only
+    # fires on a toggle, so an instance created while the debug pref is
+    # already on would silently run without debug logging.
+    $ynison->{debug_mode} = $prefs->get('ynison_debug') ? 1 : 0;
     $ynison_instances{$player->id()} = $ynison;
 
     $ynison->on_state(sub {
@@ -420,7 +452,7 @@ sub _start_ynison_for_player {
 # Start Ynison for all players assigned to a given userId (if enabled)
 sub _maybe_init_ynison {
     my $userId = shift;
-    return unless $prefs->get('enable_ynison');
+    return unless _ynison_enabled();
     return unless exists $api_clients{$userId};
 
     foreach my $player (Slim::Player::Client::clients()) {
@@ -613,6 +645,12 @@ sub _apply_yandex_state {
         $log->info("YANDEX: f$n: status-only frame (no track list): remote paused=$remote_paused - syncing play/pause only");
         _ynison_sync_play_pause($client, $remote_paused, $ynison);
         $ynison->update_cached_queue($player_state);
+        # We own the stage but the server has no queue: the phone can only
+        # mirror play/pause and has nothing to choose. Publish the LMS
+        # playlist so the session becomes controllable again (2026-12-11
+        # 12:01-12:12: the phone re-selected LMS after the queue was cleared
+        # on disconnect; only volume worked until the device was re-selected).
+        $ynison->publish_local_queue();
         return;
     }
 
@@ -947,25 +985,31 @@ sub _ynison_maybe_replenish_radio {
     );
 }
 
-sub _on_enable_ynison_change {
-    my ($pref, $new_value, $obj, $old_value) = @_;
+sub _on_ynison_transport_change {
+    my ($pref, $new_value) = @_;
+    my $transport = $new_value || 'disabled';
 
-    # React to changes in the Ynison preference, either starting Ynison
-    # for existing players or tearing down active Ynison sessions.
-    if ($new_value && !$old_value) {
-        # Ynison enabled - initialize for all players
-        foreach my $player (Slim::Player::Client::clients()) {
-            my $userId = _getUserIdForClient($player);
-            _start_ynison_for_player($player, $userId) if $userId;
-        }
-    } elsif (!$new_value && $old_value) {
-        # Ynison disabled - cleanup all instances
-        foreach my $id (keys %ynison_instances) {
-            $ynison_instances{$id}->disconnect();
-            delete $ynison_instances{$id};
-        }
-        $log->info("YANDEX: Ynison disabled");
+    # The transport is picked when an instance is created, so any change
+    # (disabled->ws/grpc, or ws<->grpc) starts from a clean slate: tear the
+    # running sessions down first, then rebuild them if a transport is left.
+    foreach my $id (keys %ynison_instances) {
+        $ynison_instances{$id}->disconnect();
+        delete $ynison_instances{$id};
     }
+
+    if ($transport eq 'disabled') {
+        # Ynison fully off - nothing may keep listening, and the debug flag
+        # (hidden in the UI at this point) is cleared so it cannot linger.
+        $prefs->set('ynison_debug', 0) if $prefs->get('ynison_debug');
+        $log->info("YANDEX: Ynison disabled");
+        return;
+    }
+
+    foreach my $player (Slim::Player::Client::clients()) {
+        my $userId = _getUserIdForClient($player);
+        _start_ynison_for_player($player, $userId) if $userId;
+    }
+    $log->info("YANDEX: Ynison transport set to $transport");
 }
 
 sub _on_ynison_debug_change {
@@ -1066,7 +1110,7 @@ sub playerEventCallback {
     }
 
     # Ynison state sync
-    if ($prefs->get('enable_ynison')) {
+    if (_ynison_enabled()) {
         my $ynison = $ynison_instances{$client->id()};
         if (!$ynison) {
             my $userId = _getUserIdForClient($client);
