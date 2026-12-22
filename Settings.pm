@@ -23,6 +23,8 @@ use Slim::Utils::Strings qw(string);
 use Slim::Utils::Prefs;
 use Slim::Utils::Log;
 
+use Slim::Web::HTTP::CSRF;
+
 use Scalar::Util qw(blessed);
 use Plugins::yandex::API::Common;
 
@@ -452,48 +454,11 @@ sub handler {
 		}
 	}
 
-	# OAuth callback — token arrives via URL parameter (bookmarklet/drag-drop)
-	if ($params->{save_token}) {
-		my $token = $params->{token};
-		if ($token) {
-			$log->info("Yandex Settings: Token received via OAuth callback, validating...");
-
-			require Plugins::yandex::API::Async;
-			my $yandex_client = Plugins::yandex::API::Async->new($token);
-			$yandex_client->init(
-				sub {
-					my $client_instance = shift;
-					my $me   = $client_instance->{me} || {};
-					my $userId = $me->{uid};
-					my $name   = _format_full_name($me);
-
-					if ($userId) {
-						my $accounts = $prefs->get('accounts') || {};
-						$accounts->{$userId} = {
-							token => $token,
-							login => $me->{login} || '',
-							name  => $name || 'Account',
-							uid   => $userId,
-						};
-						$prefs->set('accounts', $accounts);
-						$log->info("Yandex Settings: Account added/updated: userId=$userId name=$name");
-						# Re-initialize API client for this account
-						Plugins::yandex::Plugin::_remove_api_client($userId);
-						Plugins::yandex::Plugin::_init_api_client($userId);
-					}
-				},
-				sub {
-					$log->error("Yandex Settings: OAuth token validation failed.");
-				}
-			);
-
-			my $body = "<html><body style='font-family:sans-serif;text-align:center;padding-top:50px;'>
-				<h2>Authorization successful!</h2>
-				<p>The token has been saved. You can close this window and refresh the settings page.</p>
-				<script>setTimeout(function(){ window.close(); }, 3000);</script>
-			</body></html>";
-			return \$body;
-		}
+	# OAuth callback — token arrives via POST body (bookmarklet / drag-and-drop).
+	# Kept here as well as in Settings::Auth so that bookmarklets saved against
+	# this page before the legacy methods moved to their own page keep working.
+	if ($params->{save_token} && $params->{token}) {
+		return _handle_save_token($class, $client, $params, $callback, @args);
 	}
 
 	if ($params->{saveSettings}) {
@@ -623,6 +588,72 @@ sub _format_full_name {
 	}
 
 	return $name || $me->{fullName} || $me->{name} || 'Account';
+}
+
+sub _handle_save_token {
+	my ($class, $client, $params, $callback, @args) = @_;
+
+	my $token = $params->{token};
+
+	# Anti-CSRF: the callback must carry yandex_auth_csrf - a page token minted
+	# by this plugin's settings page (see Settings::Auth). Verified here and not
+	# via Slim::Web::HTTP::CSRF->protectURI() because the server-wide
+	# csrfProtectionLevel defaults to 0, so the core filter would never run.
+	# This also rejects pre-POST bookmarklets, which sent the token in the URL.
+	my $response = $args[1];
+	my $expected = '';
+	if (blessed($response) && $response->can('request') && $response->request) {
+		$expected = Slim::Web::HTTP::CSRF->makePageToken($response->request);
+	}
+	unless ($expected && $params->{yandex_csrf} && $params->{yandex_csrf} eq $expected) {
+		$log->warn("Yandex Settings: save_token rejected - missing or invalid anti-CSRF token");
+		$response->code(403) if blessed($response) && $response->can('code');
+		my $body = "<html><body style='font-family:sans-serif;text-align:center;padding-top:50px;'>
+			<h2>Request rejected</h2>
+			<p>The authorization callback is missing a valid security token.<br>
+			Please re-copy the bookmarklet code from the plugin's legacy authorization page.</p>
+			<script>setTimeout(function(){ window.close(); }, 5000);</script>
+		</body></html>";
+		return \$body;
+	}
+
+	$log->info("Yandex Settings: Token received via OAuth callback, validating...");
+
+	require Plugins::yandex::API::Async;
+	my $yandex_client = Plugins::yandex::API::Async->new($token);
+	$yandex_client->init(
+		sub {
+			my $client_instance = shift;
+			my $me   = $client_instance->{me} || {};
+			my $userId = $me->{uid};
+			my $name   = _format_full_name($me);
+
+			if ($userId) {
+				my $accounts = $prefs->get('accounts') || {};
+				$accounts->{$userId} = {
+					token => $token,
+					login => $me->{login} || '',
+					name  => $name || 'Account',
+					uid   => $userId,
+				};
+				$prefs->set('accounts', $accounts);
+				$log->info("Yandex Settings: Account added/updated: userId=$userId name=$name");
+				# Re-initialize API client for this account
+				Plugins::yandex::Plugin::_remove_api_client($userId);
+				Plugins::yandex::Plugin::_init_api_client($userId);
+			}
+		},
+		sub {
+			$log->error("Yandex Settings: OAuth token validation failed.");
+		}
+	);
+
+	my $body = "<html><body style='font-family:sans-serif;text-align:center;padding-top:50px;'>
+		<h2>Authorization successful!</h2>
+		<p>The token has been saved. You can close this window and refresh the settings page.</p>
+		<script>setTimeout(function(){ window.close(); }, 3000);</script>
+	</body></html>";
+	return \$body;
 }
 
 sub _send_json_response {

@@ -1,0 +1,175 @@
+[% PROCESS settings/header.html %]
+
+[% WRAPPER setting title="PLUGIN_YANDEX_AUTH_LEGACY" desc="PLUGIN_YANDEX_AUTH_LEGACY_DESC" %]
+<div class="prefDesc">
+    <p><b>[% "PLUGIN_YANDEX_AUTH_BROWSER" | string %]</b></p>
+    <p style="font-size: 0.9em; color: #666;">[% "PLUGIN_YANDEX_AUTH_BROWSER_DESC" | string %]</p>
+    <a href="https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
+        target="_blank" class="stdbutton"
+        style="text-decoration:none; display:inline-block; padding:5px 15px; margin-bottom:10px;">
+        [% "PLUGIN_YANDEX_AUTH_LOGIN" | string %]
+    </a>
+
+    <div style="margin-top: 15px; border-top: 1px solid #ddd; padding-top: 10px;">
+        <p><b>[% "PLUGIN_YANDEX_AUTH_CAPTURE" | string %]</b></p>
+        <p style="font-size: 0.9em; color: #666;">[% "PLUGIN_YANDEX_AUTH_BOOKMARKLET_HINT" | string %]</p>
+        <button type="button" id="yandex_bookmarklet_copy" class="stdbutton"
+            style="padding:5px 15px; background-color:#444; color:#fff;">
+            [% "PLUGIN_YANDEX_AUTH_BOOKMARKLET_COPY" | string %]
+        </button>
+        <span id="yandex_bookmarklet_copied" style="display:none; color:#2e7d32; font-weight:600; font-size:0.9em;">
+            [% "PLUGIN_YANDEX_AUTH_DEVICE_COPIED" | string %]
+        </span>
+    </div>
+
+    <div style="margin-top: 15px; border-top: 1px solid #ddd; padding-top: 10px;">
+        <p><b>[% "PLUGIN_YANDEX_AUTH_DRAG_DROP" | string %]</b></p>
+        <p style="font-size: 0.9em; color: #666;">[% "PLUGIN_YANDEX_AUTH_DRAG_DROP_DESC" | string %]</p>
+        <div id="yandex_drop_zone"
+            style="border: 2px dashed #ccc; border-radius: 8px; padding: 20px; text-align: center; color: #999; cursor: pointer; background-color: #fff; transition: all 0.3s ease;">
+            [% "PLUGIN_YANDEX_AUTH_DRAG_ZONE" | string %]
+        </div>
+    </div>
+
+    <p style="margin-top: 15px;">
+        <a id="yandex_settings_link" href="#" style="font-size: 0.9em;">[% "PLUGIN_YANDEX_BACK_TO_SETTINGS" | string %]</a>
+    </p>
+</div>
+[% END %]
+
+<script type="text/javascript">
+(function () {
+    var callbackUrl = window.location.protocol + '//' + window.location.host + window.location.pathname;
+
+    // Page token minted by Settings::LegacyAuth for this request and verified by
+    // Settings::_handle_save_token. Kept separate from pageAntiCSRFToken on
+    // purpose: the core only fills that when the server-wide CSRF protection is
+    // enabled, which it is not by default.
+    var pageCsrfToken = '[% yandex_auth_csrf | html %]';
+
+    function saveTokenViaPost(token) {
+        var body = new URLSearchParams();
+        body.append('save_token', '1');
+        body.append('token', token);
+        if (pageCsrfToken) body.append('yandex_csrf', pageCsrfToken);
+
+        return fetch(callbackUrl, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            body: body
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Capture Token: copy the bookmarklet code. The bookmarklet POSTs the token
+    // via a hidden form opened in a new tab, so the token never appears in a URL
+    // and cannot leak into browser history or reverse-proxy access logs.
+    // -------------------------------------------------------------------------
+    var copyBtn    = document.getElementById('yandex_bookmarklet_copy');
+    var copiedNote = document.getElementById('yandex_bookmarklet_copied');
+
+    if (copyBtn) {
+        var bookmarkletCode = "javascript:(function(){" +
+            "var h = location.hash;" +
+            "if (h.includes('access_token=')) {" +
+            "var t = new URLSearchParams(h.substring(1)).get('access_token');" +
+            "if (t) {" +
+            "var f = document.createElement('form');" +
+            "f.method = 'POST';" +
+            "f.action = '" + callbackUrl + "';" +
+            "f.target = '_blank';" +
+            "var i = document.createElement('input'); i.type = 'hidden'; i.name = 'save_token'; i.value = '1'; f.appendChild(i);" +
+            "i = document.createElement('input'); i.type = 'hidden'; i.name = 'token'; i.value = t; f.appendChild(i);" +
+            "i = document.createElement('input'); i.type = 'hidden'; i.name = 'yandex_csrf'; i.value = '" + pageCsrfToken + "'; f.appendChild(i);" +
+            "document.body.appendChild(f);" +
+            "f.submit();" +
+            "} else {" +
+            "alert('Empty access token in URL.');" +
+            "}" +
+            "} else {" +
+            "alert('Token not found in URL. Make sure you are on the result page.');" +
+            "}" +
+            "})();";
+
+        copyBtn.addEventListener('click', function () {
+            // No execCommand/hidden-textarea fallback on purpose: that pattern
+            // trips antivirus script heuristics. prompt() works everywhere.
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(bookmarkletCode).then(showCopiedNotice).catch(function () {
+                    window.prompt('Copy the bookmarklet code:', bookmarkletCode);
+                });
+            } else {
+                window.prompt('Copy the bookmarklet code:', bookmarkletCode);
+            }
+        });
+    }
+
+    function showCopiedNotice() {
+        if (copiedNote) {
+            copiedNote.style.display = 'inline';
+            setTimeout(function () { copiedNote.style.display = 'none'; }, 2000);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Drag & Drop: parse the token out of the dropped URL and POST it.
+    // -------------------------------------------------------------------------
+    var zone = document.getElementById('yandex_drop_zone');
+    if (zone) {
+        zone.addEventListener('dragover', function (e) {
+            e.preventDefault();
+            this.style.borderColor = '#00a000';
+            this.style.backgroundColor = '#f0fff0';
+            this.style.color = '#008000';
+        });
+
+        zone.addEventListener('dragleave', function (e) {
+            e.preventDefault();
+            this.style.borderColor = '#ccc';
+            this.style.backgroundColor = '#fff';
+            this.style.color = '#999';
+        });
+
+        zone.addEventListener('drop', function (e) {
+            e.preventDefault();
+            this.style.borderColor = '#ccc';
+            this.style.backgroundColor = '#fff';
+
+            var text = e.dataTransfer.getData('text');
+            if (text && text.indexOf('access_token=') !== -1) {
+                var hashPart = text.indexOf('#') !== -1 ? text.split('#')[1] : text;
+                var params = new URLSearchParams(hashPart);
+                var token = params.get('access_token');
+
+                if (token) {
+                    saveTokenViaPost(token)
+                        .then(function (res) {
+                            if (res.ok) {
+                                alert('[% "PLUGIN_YANDEX_AUTH_SUCCESS_MSG" | string %]');
+                                window.location.reload();
+                            } else {
+                                alert('[% "PLUGIN_YANDEX_AUTH_FAILED_MSG" | string %]');
+                            }
+                        })
+                        .catch(function () {
+                            alert('[% "PLUGIN_YANDEX_AUTH_FAILED_MSG" | string %]');
+                        });
+                } else {
+                    alert('Token could not be parsed from the dropped content.');
+                }
+            } else {
+                alert('No token found in the dropped content. Please drag the full URL of the result page.');
+            }
+        });
+    }
+
+    // Back to the main settings page, preserving the skin prefix.
+    var settingsLink = document.getElementById('yandex_settings_link');
+    if (settingsLink) {
+        settingsLink.setAttribute('href', window.location.pathname.replace(/legacyauth\.html$/, 'basic.html'));
+    }
+})();
+</script>
+
+[% PROCESS settings/footer.html %]

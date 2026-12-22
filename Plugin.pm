@@ -223,6 +223,8 @@ sub initPlugin {
     if (main::WEBUI) {
         require Plugins::yandex::Settings;
         Plugins::yandex::Settings->new();
+        require Plugins::yandex::Settings::LegacyAuth;
+        Plugins::yandex::Settings::LegacyAuth->new();
     }
 }
 

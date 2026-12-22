@@ -239,36 +239,18 @@
                 placeholder="[% 'PLUGIN_YANDEX_TOKEN_PLACEHOLDER' | string %]" style="width:340px;">
 
             <div style="margin-top: 20px; border-top: 1px solid #eee; padding-top: 15px;">
-                <p><b>[% "PLUGIN_YANDEX_AUTH_BROWSER" | string %]</b></p>
-                <p style="font-size: 0.9em; color: #666;">[% "PLUGIN_YANDEX_AUTH_BROWSER_DESC" | string %]</p>
-                <a href="https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
-                    target="_blank" class="stdbutton"
+                <p><b>[% "PLUGIN_YANDEX_AUTH_LEGACY" | string %]</b></p>
+                <p style="font-size: 0.9em; color: #666;">[% "PLUGIN_YANDEX_AUTH_LEGACY_LINK_DESC" | string %]</p>
+                <a id="yandex_legacy_auth_link" href="#" class="stdbutton"
                     style="text-decoration:none; display:inline-block; padding:5px 15px; margin-bottom:10px;">
-                    [% "PLUGIN_YANDEX_AUTH_LOGIN" | string %]
+                    [% "PLUGIN_YANDEX_AUTH_LEGACY_LINK" | string %]
                 </a>
-                <br>
-                <a id="yandex_bookmarklet" href="#" class="stdbutton"
-                    style="text-decoration:none; display:inline-block; padding:5px 15px; background-color:#444; color:#fff;"
-                    onclick="alert('Drag this button to your bookmarks bar!'); return false;">
-                    Capture Token
-                </a>
-
-                <div style="margin-top: 15px; border-top: 1px solid #ddd; padding-top: 10px;">
-                    <p><b>[% "PLUGIN_YANDEX_AUTH_DRAG_DROP" | string %]</b></p>
-                    <p style="font-size: 0.9em; color: #666;">[% "PLUGIN_YANDEX_AUTH_DRAG_DROP_DESC" | string %]</p>
-                    <div id="yandex_drop_zone"
-                        style="border: 2px dashed #ccc; border-radius: 8px; padding: 20px; text-align: center; color: #999; cursor: pointer; background-color: #fff; transition: all 0.3s ease;">
-                        [% "PLUGIN_YANDEX_AUTH_DRAG_ZONE" | string %]
-                    </div>
-                </div>
             </div>
         </div>
     </details>
 </div>
 
-<script type="text/javascript">
-[% PROCESS plugins/yandex/settings/qrcode.min.js %]
-</script>
+<script type="text/javascript" src="/plugins/yandex/settings/qrcode.min.js"></script>
 <script type="text/javascript">
 (function () {
     var callbackUrl = window.location.protocol + '//' + window.location.host + window.location.pathname;
@@ -470,26 +452,14 @@
         var text = codeEl ? codeEl.textContent.trim() : '';
         if (!text) return;
 
+        // No execCommand/hidden-textarea fallback on purpose: that pattern
+        // trips antivirus script heuristics. prompt() works everywhere.
         if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(showCopiedNotice).catch(fallbackCopy);
+            navigator.clipboard.writeText(text).then(showCopiedNotice).catch(function () {
+                window.prompt('Copy the code:', text);
+            });
         } else {
-            fallbackCopy();
-        }
-
-        function fallbackCopy() {
-            var ta = document.createElement('textarea');
-            ta.value = text;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            try {
-                document.execCommand('copy');
-                showCopiedNotice();
-            } catch (e) {
-                alert('Code: ' + text);
-            }
-            document.body.removeChild(ta);
+            window.prompt('Copy the code:', text);
         }
 
         function showCopiedNotice() {
@@ -703,60 +673,12 @@
     if (qrCloseErrBtn) qrCloseErrBtn.addEventListener('click', resetQrUI);
 
     // -------------------------------------------------------------------------
-    // Fallback Methods: Bookmarklet & Drag-and-Drop
+    // Legacy methods (bookmarklet / drag-and-drop) live on the separate auth
+    // page; link to it preserving the current skin prefix (with/without /material/).
     // -------------------------------------------------------------------------
-    var bookmarkletEl = document.getElementById('yandex_bookmarklet');
-    if (bookmarkletEl) {
-        var jsCode = "javascript:(function(){" +
-            "var hash = location.hash;" +
-            "if (hash.includes('access_token=')) {" +
-            "var token = new URLSearchParams(hash.substring(1)).get('access_token');" +
-            "if (token) {" +
-            "window.open('" + callbackUrl + "?save_token=1&token=' + token);" +
-            "}" +
-            "} else {" +
-            "alert('Token not found in URL. Make sure you are on the result page.');" +
-            "}" +
-            "})();";
-        bookmarkletEl.setAttribute('href', jsCode);
-    }
-
-    var zone = document.getElementById('yandex_drop_zone');
-    if (zone) {
-        zone.addEventListener('dragover', function (e) {
-            e.preventDefault();
-            this.style.borderColor = '#00a000';
-            this.style.backgroundColor = '#f0fff0';
-            this.style.color = '#008000';
-        });
-
-        zone.addEventListener('dragleave', function (e) {
-            e.preventDefault();
-            this.style.borderColor = '#ccc';
-            this.style.backgroundColor = '#fff';
-            this.style.color = '#999';
-        });
-
-        zone.addEventListener('drop', function (e) {
-            e.preventDefault();
-            this.style.borderColor = '#ccc';
-            this.style.backgroundColor = '#fff';
-
-            var text = e.dataTransfer.getData('text');
-            if (text && text.indexOf('access_token=') !== -1) {
-                var hashPart = text.indexOf('#') !== -1 ? text.split('#')[1] : text;
-                var params = new URLSearchParams(hashPart);
-                var token = params.get('access_token');
-
-                if (token) {
-                    window.location.href = callbackUrl + "?save_token=1&token=" + token;
-                } else {
-                    alert('Token could not be parsed from the dropped content.');
-                }
-            } else {
-                alert('No token found in the dropped content. Please drag the full URL of the result page.');
-            }
-        });
+    var legacyLink = document.getElementById('yandex_legacy_auth_link');
+    if (legacyLink) {
+        legacyLink.setAttribute('href', window.location.pathname.replace(/basic\.html$/, 'legacyauth.html'));
     }
 })();
 </script>

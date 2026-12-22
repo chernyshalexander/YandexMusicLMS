@@ -118,6 +118,34 @@ PLUGIN_YANDEX_AUTH_DRAG_ZONE
 	EN	Drop URL here
 	RU	Перетащите ссылку сюда
 
+PLUGIN_YANDEX_AUTH_LEGACY
+	EN	Browser Token Capture
+	RU	Захват токена через браузер
+
+PLUGIN_YANDEX_AUTH_LEGACY_DESC
+	EN	Legacy login methods moved here from the main settings page.
+	RU	Устаревшие способы входа перенесены сюда с основной страницы настроек.
+
+PLUGIN_YANDEX_AUTH_LEGACY_LINK
+	EN	Open legacy authorization page
+	RU	Открыть страницу устаревших способов авторизации
+
+PLUGIN_YANDEX_AUTH_LEGACY_LINK_DESC
+	EN	Browser-based capture (bookmarklet / drag-and-drop) moved to a separate settings page.
+	RU	Захват токена через браузер (закладка / перетаскивание) перенесён на отдельную страницу настроек.
+
+PLUGIN_YANDEX_AUTH_BOOKMARKLET_COPY
+	EN	Copy Capture Token bookmarklet
+	RU	Скопировать закладку «Захват токена»
+
+PLUGIN_YANDEX_AUTH_BOOKMARKLET_HINT
+	EN	Click to copy the bookmarklet code, then save it as a browser bookmark. After logging in via Yandex, run the bookmark on the result page.
+	RU	Нажмите, чтобы скопировать код закладки, и сохраните его как закладку браузера. После входа через Яндекс запустите закладку на итоговой странице.
+
+PLUGIN_YANDEX_BACK_TO_SETTINGS
+	EN	Back to main settings
+	RU	Вернуться к основным настройкам
+
 PLUGIN_YANDEX_MAX_BITRATE
 	EN	Maximum Audio Quality
 	RU	Максимальное качество звука
@@ -928,16 +956,16 @@ PLUGIN_YANDEX_AUTH_QR_SUCCESS
 	RU	Вход по QR-коду успешен! Добавлен аккаунт:
 
 PLUGIN_YANDEX_AUTH_FALLBACK_TITLE
-	EN	Alternative Login Methods (Fallback)
-	RU	Резервные методы входа (Альтернативные)
+	EN	Alternative Login Methods
+	RU	Альтернативные методы входа
 
 PLUGIN_YANDEX_AUTH_FALLBACK_DESC
-	EN	Use manual token entry or browser bookmarklet if Device Code authorization is unavailable.
-	RU	Используйте ручной ввод токена или закладку браузера, если авторизация по коду устройства недоступна.
+	EN	Use manual token entry if Device Code authorization is unavailable.
+	RU	Используйте ручной ввод токена, если авторизация по коду устройства недоступна.
 
 PLUGIN_YANDEX_AUTH_FALLBACK_TOGGLE
-	EN	Show fallback methods (Manual token / Browser bookmarklet)
-	RU	Показать резервные методы (Ручной ввод токена / Закладка браузера)
+	EN	Show alternative methods (Manual token / Browser capture)
+	RU	Показать альтернативные методы (Ручной ввод токена / Захват через браузер)
 
 PLUGIN_YANDEX_ADD_ACCOUNT
 	EN	Add Account (Manual Token)
