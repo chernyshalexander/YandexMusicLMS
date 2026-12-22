@@ -43,7 +43,15 @@ sub startScan { if (main::SCANNER) {
     my ($class) = @_;
 
     require Plugins::yandex::API::Sync;
-    $ct = 'mp3';
+
+    # Import-time content type mirrors the reference plugins (TIDAL/Deezer/
+    # Zvuk): derive it from the quality preference. The real codec of a track
+    # is only known when its stream is resolved - ProtocolHandler persists it
+    # to the tracks row on first playback (see getNextTrack), overwriting this
+    # default for played tracks.
+    my $q = Plugins::yandex::API::Common::normalize_quality($prefs->get('max_bitrate'));
+    $ct = ($q eq 'superb') ? 'flac-MP4' : 'mp3';
+
     $splitChar = substr(Slim::Utils::Prefs::preferences('server')->get('splitList'), 0, 1);
 
     my $accounts = _enabledAccounts();
@@ -412,7 +420,7 @@ sub _prepareTrack {
         AUDIO        => 1,
         EXTID        => $url,
         CONTENT_TYPE => $ct,
-        LOSSLESS     => 0,
+        LOSSLESS     => ($ct eq 'flac-MP4' ? 1 : 0),
     };
 
     if ($track->{artists} && @{$track->{artists}} > 1) {

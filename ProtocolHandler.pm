@@ -623,7 +623,12 @@ sub _resolveStreamUrl {
             # it before every stream (re)open.
             $cache->set('yandex_meta_' . $track_id, $cached_meta, 86400);
 
-            # Explicitly set metadata in LMS DB for proper UI display
+            # Explicitly set metadata in LMS DB for proper UI display.
+            # integrateRemote is required for remote URLs: without it the call
+            # short-circuits to Slim::Schema::RemoteTrack->updateOrCreate,
+            # which only updates the in-memory LRU object and never writes the
+            # tracks table (format would revert to the Importer's default after
+            # an LMS restart). With it the DBIC path updates the row in place.
             my $track_url = $song->track()->url();
             eval {
                 my $ct          = _content_type_for_codec($codec);
@@ -632,18 +637,21 @@ sub _resolveStreamUrl {
 
                 if ($ct) {
                     Slim::Schema->updateOrCreate({
-                        url        => $track_url,
-                        readTags   => 0,
-                        commit     => 1,
-                        attributes => {
+                        url             => $track_url,
+                        readTags        => 0,
+                        commit          => 1,
+                        integrateRemote => 1,
+                        attributes      => {
                             CONTENT_TYPE => $ct,
                             LOSSLESS     => $is_lossless,
                         },
                     });
+                    # updateOrCreate with integrateRemote does not touch the
+                    # in-memory RemoteTrack - keep it in sync for the current
+                    # session (RemoteTrack::update() is a no-op, so no ->update).
                     my $track_obj = $song->track();
                     if ($track_obj && $track_obj->can('content_type') && ($track_obj->content_type || '') ne $ct) {
                         $track_obj->content_type($ct);
-                        $track_obj->update() if $track_obj->can('update');
                     }
                     Slim::Schema->clearContentTypeCache($track_url);
 

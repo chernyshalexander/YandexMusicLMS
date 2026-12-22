@@ -122,9 +122,16 @@ sub initPlugin {
 
     my $deps = Plugins::yandex::API::Async::check_dependencies();
     if (!$deps->{rijndael} || !$deps->{ffmpeg}) {
-        $log->error("YANDEX: Missing critical dependencies! FLAC/AAC(MP4) playback may fail. Missing: " .
-            (!$deps->{rijndael} ? 'Crypt::Rijndael ' : '') .
-            (!$deps->{ffmpeg} ? 'ffmpeg' : ''));
+        # Not fatal - both have built-in fallbacks. State what actually
+        # changes instead of claiming playback may fail (an old user report
+        # read this as "FLAC is broken without Crypt::Rijndael").
+        my @missing;
+        push @missing, "Crypt::Rijndael (encraw decryption via built-in pure-Perl AES - slower, higher CPU)"
+            unless $deps->{rijndael};
+        push @missing, "ffmpeg (flac-mp4/aac-mp4 demuxing via built-in pure-Perl MP4 demuxer)"
+            unless $deps->{ffmpeg};
+        $log->error("YANDEX: Optional dependencies missing - built-in fallbacks will be used: " .
+            join('; ', @missing));
     }
 
     # Register Importer for OnlineLibrary
