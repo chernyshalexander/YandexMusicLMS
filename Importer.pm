@@ -42,6 +42,21 @@ sub initPlugin {
 sub startScan { if (main::SCANNER) {
     my ($class) = @_;
 
+    # Consume the scan-mode marker set by needsUpdate(). A 'dirty' scan
+    # transfers the changed-codec set (yandex_dirty_tracks) into the tracks
+    # rows without any Yandex API calls or a full library pass. The marker is
+    # removed in both branches so a stale one can never force a dirty-only
+    # scan after a later full scan.
+    my $mode = $cache->get('yandex_scan_mode');
+    $cache->remove('yandex_scan_mode');
+
+    if (($mode || '') eq 'dirty') {
+        _applyDirtyCodecs($class);
+        $cache->set('yandex_last_dirty_pass', time(), '1y');
+        Slim::Music::Import->endImporter($class);
+        return;
+    }
+
     require Plugins::yandex::API::Sync;
 
     # Import-time content type mirrors the reference plugins (TIDAL/Deezer/
@@ -88,6 +103,42 @@ sub startScan { if (main::SCANNER) {
     }
 
     Slim::Music::Import->endImporter($class);
+} }
+
+# Apply the yandex_dirty_tracks set (trackId => codec) to the tracks rows.
+# Runs in the scanner process - the only legitimate writer of tracks rows for
+# remote URLs. ORM-only, UPDATE-only: rs('Track')->single() never INSERTs, so
+# radio tracks that were never imported are simply skipped. The core caches
+# (contentTypeCache/lastTrack) live in the server process and are not touched
+# here. No Yandex API calls.
+sub _applyDirtyCodecs { if (main::SCANNER) {
+    my ($class) = @_;
+
+    my $dirty = $cache->get('yandex_dirty_tracks') || {};
+    return unless ref $dirty eq 'HASH' && keys %$dirty;
+
+    require Plugins::yandex::ProtocolHandler;
+
+    my $rs    = Slim::Schema->rs('Track');
+    my $count = 0;
+
+    for my $trackId (keys %$dirty) {
+        my $codec = $dirty->{$trackId} or next;
+
+        my $ct = eval { Plugins::yandex::ProtocolHandler::_content_type_for_codec($codec) };
+        next unless $ct;
+
+        my $track = $rs->single({ url => "yandexmusic://$trackId" }) or next;
+        $track->update({
+            content_type => $ct,
+            lossless     => ($ct eq 'flac-MP4' ? 1 : 0),
+            updated_time => time(),
+        });
+        $count++;
+    }
+
+    $cache->remove('yandex_dirty_tracks');
+    main::INFOLOG && $log->is_info && $log->info("YANDEX: dirty codec pass updated $count of " . scalar(keys %$dirty) . " changed tracks");
 } }
 
 sub scanAlbums { if (main::SCANNER) {
@@ -331,9 +382,28 @@ sub needsUpdate { if (!main::SCANNER) {
             main::INFOLOG && $log->is_info && $log->info("Yandex fingerprint comparison: current=$fingerprint vs cached=$lastFingerprint");
 
             my $needsScan = $fingerprint ne $lastFingerprint;
-            main::INFOLOG && $log->is_info && $log->info("Yandex needsUpdate result: " . ($needsScan ? 'SCAN NEEDED (fingerprint changed)' : 'SKIP SCAN (fingerprint unchanged)'));
+            if ($needsScan) {
+                main::INFOLOG && $log->is_info && $log->info("Yandex needsUpdate result: SCAN NEEDED (fingerprint changed)");
+                return $cb->(1);
+            }
 
-            $cb->($needsScan ? 1 : 0);
+            # Library unchanged. Playback never writes the library DB; the
+            # ProtocolHandler records each resolved codec in yandex_meta_<id>
+            # and marks changed tracks in yandex_dirty_tracks (plus the
+            # yandex_last_play stamp). If a codec changed since the last full
+            # scan and has not been transferred yet, request a scan and tag it
+            # 'dirty' so startScan applies only the dirty set - no Yandex API
+            # calls, no full library pass.
+            my $lastDirtyPass = $cache->get('yandex_last_dirty_pass') || 0;
+            my $lastPlay      = $cache->get('yandex_last_play') || 0;
+            if ($lastPlay > $lastScanTime && $lastPlay > $lastDirtyPass) {
+                $cache->set('yandex_scan_mode', 'dirty', '2h');
+                main::INFOLOG && $log->is_info && $log->info("Yandex needsUpdate result: SCAN NEEDED (dirty codec transfer)");
+                return $cb->(1);
+            }
+
+            main::INFOLOG && $log->is_info && $log->info("Yandex needsUpdate result: SKIP SCAN (fingerprint unchanged)");
+            $cb->(0);
         },
         sub {
             my $error = shift;
@@ -407,6 +477,23 @@ sub _prepareTrack {
 
     my $track_num = $track->{_track_number} || 0;
 
+    # The scanner is the only legitimate writer of tracks rows for remote
+    # URLs. The playback path never touches the DB; instead it records the
+    # codec actually served by Yandex in the yandex_meta_<id> cache (30d TTL,
+    # merged on every playback). Semantics: last-play wins - each scan
+    # rewrites CONTENT_TYPE/LOSSLESS to the most recently played codec for
+    # played tracks, pref-based default for never-played ones. Playcount and
+    # rating live in tracks_persistent and are not part of trackData, so they
+    # survive rescan. A playback after this scan re-arms the trigger
+    # (needsUpdate checks yandex_last_play vs yandex_library_last_scan).
+    my $track_ct = $ct;
+    if (my $meta = $cache->get('yandex_meta_' . $trackId)) {
+        if ($meta->{codec}) {
+            my $real_ct = eval { Plugins::yandex::ProtocolHandler::_content_type_for_codec($meta->{codec}) };
+            $track_ct = $real_ct if $real_ct;
+        }
+    }
+
     my $trackData = {
         url          => $url,
         TITLE        => $track->{title} || 'Unknown',
@@ -419,8 +506,8 @@ sub _prepareTrack {
         COVER        => $album->{coverUri} ? _normalizeImageUrl($album->{coverUri}) : '',
         AUDIO        => 1,
         EXTID        => $url,
-        CONTENT_TYPE => $ct,
-        LOSSLESS     => ($ct eq 'flac-MP4' ? 1 : 0),
+        CONTENT_TYPE => $track_ct,
+        LOSSLESS     => ($track_ct eq 'flac-MP4' ? 1 : 0),
     };
 
     if ($track->{artists} && @{$track->{artists}} > 1) {

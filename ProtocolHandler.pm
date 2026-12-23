@@ -618,17 +618,35 @@ sub _resolveStreamUrl {
 
             # Codec and AES key are constants of the track (Deezer derives its
             # key from the track id forever, Tidal/Qobuz cache track meta for
-            # 30-90 days) - keep them for a day instead of an hour. The CDN URL
-            # itself is the only short-lived part; updateOnStream() re-resolves
-            # it before every stream (re)open.
-            $cache->set('yandex_meta_' . $track_id, $cached_meta, 86400);
+            # 30-90 days) - keep them for 30 days. The CDN URL itself is the
+            # only short-lived part; updateOnStream() re-resolves it before
+            # every stream (re)open. The long TTL also lets the Importer pick
+            # up the real codec of played tracks at the next scan.
+            $cache->set('yandex_meta_' . $track_id, $cached_meta, '30d');
 
-            # Explicitly set metadata in LMS DB for proper UI display.
-            # integrateRemote is required for remote URLs: without it the call
-            # short-circuits to Slim::Schema::RemoteTrack->updateOrCreate,
-            # which only updates the in-memory LRU object and never writes the
-            # tracks table (format would revert to the Importer's default after
-            # an LMS restart). With it the DBIC path updates the row in place.
+            # Marker for Importer::needsUpdate(): stamp only when this track's
+            # codec actually changed (quality pref switch, or the first time a
+            # track is played). Steady-state playback of known (track, codec)
+            # pairs produces no marker, so the hourly online-only rescan runs
+            # only when there is something new to persist.
+            if (!defined $prev_codec || (defined $codec && $prev_codec ne $codec)) {
+                $cache->set('yandex_last_play', time(), '30d');
+
+                # Explicit set of tracks whose codec changed: the scanner's
+                # dirty-only pass applies it to the tracks rows without any
+                # Yandex API calls. DbCache has no key enumeration, so the
+                # set must be recorded explicitly.
+                my $dirty = $cache->get('yandex_dirty_tracks') || {};
+                $dirty->{$track_id} = $codec if $codec;
+                $cache->set('yandex_dirty_tracks', $dirty, '30d');
+            }
+
+            # Playback never writes the library DB (reference plugins
+            # TIDAL/Qobuz/Deezer/Spotty/Zvuk don't either; a 0.798.2 attempt to
+            # updateOrCreate tracks rows from here blocked the event loop for
+            # 30s while the scanner held the SQLite write lock). The codec is
+            # kept in the yandex_meta_ cache above and persisted by the
+            # Importer at the next scan. Only in-memory state is updated here.
             my $track_url = $song->track()->url();
             eval {
                 my $ct          = _content_type_for_codec($codec);
@@ -636,22 +654,14 @@ sub _resolveStreamUrl {
                 my $is_vbr      = $is_lossless ? 1 : undef;
 
                 if ($ct) {
-                    Slim::Schema->updateOrCreate({
-                        url             => $track_url,
-                        readTags        => 0,
-                        commit          => 1,
-                        integrateRemote => 1,
-                        attributes      => {
-                            CONTENT_TYPE => $ct,
-                            LOSSLESS     => $is_lossless,
-                        },
-                    });
-                    # updateOrCreate with integrateRemote does not touch the
-                    # in-memory RemoteTrack - keep it in sync for the current
-                    # session (RemoteTrack::update() is a no-op, so no ->update).
+                    # Keep the in-memory RemoteTrack in sync for this session
+                    # (RemoteTrack::update() is a no-op, so no ->update call).
                     my $track_obj = $song->track();
                     if ($track_obj && $track_obj->can('content_type') && ($track_obj->content_type || '') ne $ct) {
                         $track_obj->content_type($ct);
+                    }
+                    if ($track_obj && $track_obj->can('lossless')) {
+                        $track_obj->lossless($is_lossless);
                     }
                     Slim::Schema->clearContentTypeCache($track_url);
 
@@ -877,7 +887,7 @@ sub _update_real_bitrate {
 
     if (($meta->{content_length} || 0) != $length) {
         $meta->{content_length} = $length;
-        $cache->set('yandex_meta_' . $track_id, $meta, 86400);
+        $cache->set('yandex_meta_' . $track_id, $meta, '30d');
     }
 
     my $duration = $meta->{duration}
@@ -894,7 +904,7 @@ sub _update_real_bitrate {
     $meta->{bitrate}           = $bps;
     $meta->{bitrate_source}    = 'content-length';
     $meta->{bitrate_estimated} = 0;
-    $cache->set('yandex_meta_' . $track_id, $meta, 86400);
+    $cache->set('yandex_meta_' . $track_id, $meta, '30d');
 
     my $is_lossless = ($meta->{codec} || '') =~ /^flac/ ? 1 : 0;
     eval { Slim::Music::Info::setBitrate($track_url, $bps, $is_lossless ? 1 : undef) };
@@ -934,7 +944,7 @@ sub _promote_stored_bitrate {
     $meta->{bitrate}           = $bps;
     $meta->{bitrate_source}    = 'content-length';
     $meta->{bitrate_estimated} = 0;
-    Slim::Utils::Cache->new()->set('yandex_meta_' . $track_id, $meta, 86400);
+    Slim::Utils::Cache->new()->set('yandex_meta_' . $track_id, $meta, '30d');
     eval { Slim::Music::Info::setBitrate($url, $bps, $is_lossless ? 1 : undef) };
     return $bps;
 }

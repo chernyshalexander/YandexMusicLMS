@@ -42,7 +42,7 @@
 
 ###### Качество (Quality)
 
-Настройка задаёт **максимальное запрошенное** качество. Фактический кодек зависит от подписки и конкретного трека; реальный формат сохраняется в метаданные при первом воспроизведении трека и отображается в интерфейсе.
+Настройка задаёт **максимальное запрошенное** качество. Фактический кодек зависит от подписки и конкретного трека; реальный формат фиксируется при первом воспроизведении (хранится 30 дней) и отображается в интерфейсе сразу. В библиотеку он переносится автоматически в течение часа штатным почасовым опросом онлайн-библиотек (или ручным rescan) — перенос выполняется «лёгким» сканом только изменённых треков, без запросов к API Яндекса; полный обход библиотеки происходит лишь при изменении самой библиотеки. При смене качества формат обновляется после ближайшего скана. Для гарантированного переноса в фиксированное время (например ночью) можно использовать встроенный плагин LMS **Rescan Timer**: в его настройках включите расписание и выберите тип скана «online library» — локальные файлы при этом не пересканируются.
 
 | Настройка | Запрос к Яндексу | Типичный результат |
 |---|---|---|
@@ -147,7 +147,7 @@ OAuth authorization is required. Open the plugin settings and use one of the met
 
 ###### Quality
 
-The setting defines the **maximum requested** quality. The actual codec depends on the subscription and the specific track; the real format is stored in track metadata on first playback and shown in the UI.
+The setting defines the **maximum requested** quality. The actual codec depends on the subscription and the specific track; the real format is recorded on first playback (kept for 30 days) and shown in the UI immediately. It is carried into the library automatically within an hour by the built-in hourly online-library poll (or a manual rescan) — the transfer is a "light" scan of only the changed tracks, with no Yandex API calls; a full library pass runs only when the library itself changed. After a quality change the format is updated at the next scan. For a guaranteed transfer at a fixed time (e.g. nightly), use the built-in LMS **Rescan Timer** plugin: enable its schedule and choose the "online library" scan type — local files are not rescanned.
 
 | Setting | Request to Yandex | Typical result |
 |---|---|---|
