@@ -525,6 +525,30 @@ sub updateOnStream {
     }, $errorCb);
 }
 
+# Core hook (StreamingController::_Stream): called right before $player->play(),
+# which builds the slimproto strm command. For AAC output the container byte is
+# derived from $song->wantFormat (Slim::Player::Squeezebox::stream_s):
+#   wantFormat 'aac' -> '2' (ADTS), anything else -> '5' (MP4FF).
+# The yma->aac convert rule outputs an ADTS stream while wantFormat still holds
+# the source override 'yma', so the player receives fmt='a' container='5' and
+# rejects the ADTS bytes as MP4 ("Decoder does not support file format", STAT
+# STMn code 0). Re-pointing wantFormat to 'aac' here makes LMS announce the
+# stream as ADTS. Only touches the yma->aac path; ymf->flc is unaffected (FLAC
+# strm carries no container byte) and the resume path already uses wantFormat
+# 'aac' via formatOverride.
+sub onStream {
+    my ($class, $client, $song) = @_;
+
+    return unless $song && $song->can('wantFormat') && $song->can('streamformat');
+
+    my $want      = $song->wantFormat()      // '';
+    my $streamfmt = $song->streamformat()    // '';
+    if ($want eq 'yma' && $streamfmt eq 'aac') {
+        $song->wantFormat('aac');
+        $log->info("YANDEX: onStream: wantFormat yma -> aac (strm ADTS container byte)");
+    }
+}
+
 sub _resolveStreamUrl {
     my ($class, $song, $successCb, $errorCb) = @_;
 
