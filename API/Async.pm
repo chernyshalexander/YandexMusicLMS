@@ -1318,23 +1318,9 @@ sub get_track_direct_url {
             . " transport=$transport codec=$codec bitrate=$bitrate_kbps realId=$real_id gain=$gain"
             . " encrypted=" . ($aes_key ? 'yes' : 'no'));
 
-        # Fallback to /download-info if codec requires FFmpeg and it's missing
-        if ($codec =~ /-mp4$/) {
-            my $needs_fallback = 0;
-            my $demux = Slim::Utils::Prefs::preferences('plugin.yandex')->get('demux_backend') || 'ffmpeg';
-
-            # Both flac-mp4 and aac-mp4 are supported by the internal pure-Perl demuxer.
-            if ($demux eq 'ffmpeg' && !_find_ffmpeg()) {
-                $needs_fallback = 1;
-            }
-
-            if ($needs_fallback) {
-                $log->warn("YANDEX: Codec=$codec requires FFmpeg but it's missing, falling back to download-info (quality=$quality_profile)");
-                $self->_get_track_download_info_url($track_id, $quality_profile, $cb, { exclude_mp4 => 1 });
-                return;
-            }
-        }
-
+        # -mp4 codecs (flac-mp4, aac-mp4, he-aac-mp4) are always accepted:
+        # demux_backend=ffmpeg uses the ffmpeg binary when present, otherwise
+        # ProtocolHandler transparently enables the internal pure-Perl MP4Demux.
         my $bitrate = ($bitrate_kbps || 0) * 1000;
 
         unless ($aes_key) {
