@@ -44,12 +44,14 @@
 
 Настройка задаёт **максимальное запрошенное** качество. Фактический кодек зависит от подписки и конкретного трека; реальный формат фиксируется при первом воспроизведении (хранится 30 дней) и отображается в интерфейсе сразу. В библиотеку он переносится автоматически в течение часа штатным почасовым опросом онлайн-библиотек (или ручным rescan) — перенос выполняется «лёгким» сканом только изменённых треков, без запросов к API Яндекса; полный обход библиотеки происходит лишь при изменении самой библиотеки. При смене качества формат обновляется после ближайшего скана. Для гарантированного переноса в фиксированное время (например ночью) можно использовать встроенный плагин LMS **Rescan Timer**: в его настройках включите расписание и выберите тип скана «online library» — локальные файлы при этом не пересканируются.
 
-| Настройка | Запрос к Яндексу | Типичный результат |
-|---|---|---|
-| Экономичное (efficient) | `lq` | HE-AAC / AAC, ≈64 кбит/с |
-| Оптимальное (balanced) | `nq` | AAC / MP3, ≈128–256 кбит/с (типично ~192) |
-| Высокое (high) | `lossless` + codecs=mp3 | MP3 до 320 кбит/с |
-| Превосходное (superb) | `lossless` | FLAC (FLAC-in-MP4, ≈700–1100 кбит/с); если FLAC недоступен — лучший доступный AAC/MP3 |
+| Настройка (pref) | `quality=` | `codecs=` (в порядке приоритета) | Типичный результат |
+|---|---|---|---|
+| Экономичное (efficient) | `lq` | `he-aac-mp4,he-aac,aac,mp3` | HE-AAC / AAC, ≈64 кбит/с |
+| Оптимальное (balanced) | `nq` | `aac-mp4,aac,mp3,he-aac,he-aac-mp4` | AAC / MP3, ≈128–256 кбит/с (типично ~192) |
+| Высокое (high) | `lossless` | `mp3` | MP3 до 320 кбит/с |
+| Превосходное (superb) | `lossless` | `flac-mp4,flac,aac-mp4,aac,he-aac,mp3,he-aac-mp4` | FLAC (FLAC-in-MP4, ≈700–1100 кбит/с); если FLAC недоступен — первый доступный из списка |
+
+Список `codecs` передаётся серверу как приоритетный: возвращается первый доступный кодек, поэтому при «Превосходном» на треках/аккаунтах без FLAC ответ деградирует вниз по списку вплоть до mp3. Битрейт в запросе не участвует — только категория `quality`; фактический битрейт возвращается в ответе.
 
 ###### Транспорт потока
 
@@ -151,12 +153,14 @@ OAuth authorization is required. Open the plugin settings and use one of the met
 
 The setting defines the **maximum requested** quality. The actual codec depends on the subscription and the specific track; the real format is recorded on first playback (kept for 30 days) and shown in the UI immediately. It is carried into the library automatically within an hour by the built-in hourly online-library poll (or a manual rescan) — the transfer is a "light" scan of only the changed tracks, with no Yandex API calls; a full library pass runs only when the library itself changed. After a quality change the format is updated at the next scan. For a guaranteed transfer at a fixed time (e.g. nightly), use the built-in LMS **Rescan Timer** plugin: enable its schedule and choose the "online library" scan type — local files are not rescanned.
 
-| Setting | Request to Yandex | Typical result |
-|---|---|---|
-| Efficient | `lq` | HE-AAC / AAC, ≈64 kbps |
-| Balanced | `nq` | AAC / MP3, ≈128–256 kbps (typically ~192) |
-| High | `lossless` + codecs=mp3 | MP3 up to 320 kbps |
-| Superb | `lossless` | FLAC (FLAC-in-MP4, ≈700–1100 kbps); if FLAC is unavailable — the best available AAC/MP3 |
+| Setting (pref) | `quality=` | `codecs=` (in priority order) | Typical result |
+|---|---|---|---|
+| Efficient | `lq` | `he-aac-mp4,he-aac,aac,mp3` | HE-AAC / AAC, ≈64 kbps |
+| Balanced | `nq` | `aac-mp4,aac,mp3,he-aac,he-aac-mp4` | AAC / MP3, ≈128–256 kbps (typically ~192) |
+| High | `lossless` | `mp3` | MP3 up to 320 kbps |
+| Superb | `lossless` | `flac-mp4,flac,aac-mp4,aac,he-aac,mp3,he-aac-mp4` | FLAC (FLAC-in-MP4, ≈700–1100 kbps); if FLAC is unavailable — the first available codec from the list |
+
+The `codecs` list is sent to the server as a priority list: the first available codec is returned, so at "Superb" tracks/accounts without FLAC degrade down the list as far as mp3. Bitrate is not part of the request — only the `quality` category; the actual bitrate comes back in the response.
 
 ###### Stream Transport
 
