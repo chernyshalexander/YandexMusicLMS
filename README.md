@@ -31,18 +31,61 @@
 4. **Drag-and-Drop:** нажмите «Login to yandex», в открывшемся окне авторизуйтесь в Яндексе и перетащите URL с токеном из адресной строки браузера в поле настройки.
 5. **Вручную:** используйте [yandex-music-token](https://github.com/MarshalX/yandex-music-token) и вставьте токен в поле настроек.
 
-##### Качество звука и бэкенды
+
 
 ###### Необязательные компоненты
 
+Дополнительно могут потребоваться **Crypt::Rijndael** и **ffmpeg**.
+
+
 | Компонент | Для чего нужен | Если не установлен |
 |---|---|---|
-| **Crypt::Rijndael** | Быстрое AES-расшифрование зашифрованных потоков (encraw) | Плагин продолжает работать на встроенном pure-Perl AES — медленнее, выше нагрузка на CPU (заметно на слабых/ARM-машинах). Установка: `sudo apt install libcrypt-rijndael-perl` |
-| **ffmpeg** | Извлечение FLAC/AAC из MP4-контейнера (режим демукса «FFmpeg») | Работает встроенный pure-Perl демуксер; если ffmpeg не найден, настройка демукса принудительно «Internal» |
+| **Crypt::Rijndael** | Быстрое AES-расшифрование зашифрованных потоков (encraw) | Плагин продолжает работать на встроенном pure-Perl AES — медленнее, выше нагрузка на CPU (заметно на слабых/ARM-машинах).  |
+| **ffmpeg** | Извлечение FLAC/AAC из MP4-контейнера (режим демукса «FFmpeg») | Работает встроенный pure-Perl демуксер; если ffmpeg не найден, настройка демукса принудительно «Internal».  |
 
-###### Качество (Quality)
+<details>
+<summary><b>Установка компонентов на разных платформах</b></summary>
 
-Настройка задаёт **максимальное запрошенное** качество. Что будет возвращено фактически — зависит от самого сервиса.
+**Linux (Debian/Ubuntu)** — команды из таблицы выше:
+
+```bash
+sudo apt install libcrypt-rijndael-perl ffmpeg
+```
+
+**Windows.** Crypt::Rijndael на 64-битной Windows при стандартной установке Lyrion Music Server появляется в системе автоматически вместе с распакованным Strawberry Perl — отдельно ставить не нужно. ffmpeg проще всего установить через встроенный менеджер пакетов:
+
+```powershell
+winget install Gyan.FFmpeg
+```
+
+Либо скачать готовый архив (сборки от Gyan или BtbN), распаковать и добавить путь к папке `bin` в системную переменную `PATH`.
+
+**macOS** — удобнее всего через пакетный менеджер Homebrew:
+
+```bash
+brew install ffmpeg cpanminus
+cpanm Crypt::Rijndael
+```
+
+**Raspberry Pi**
+
+- Raspberry Pi OS / DietPi: используются стандартные команды `apt`, как в обычном Debian/Ubuntu (см. Linux выше).
+- piCorePlayer (Tiny Core Linux): система работает в оперативной памяти и использует собственный менеджер пакетов `tce-load`.
+  1. **ffmpeg**: устанавливается через веб-интерфейс piCorePlayer (вкладка *LMS → Install additional packages* или через *Extensions* → выбрать `ffmpeg.tcz`).
+  2. **Crypt::Rijndael**: готового `.tcz`-пакета может не быть в базовом репозитории. Потребуется установить компилятор (`compiletc.tcz` и `perl5.tcz` через `tce-load -wi`), собрать модуль через `cpan Crypt::Rijndael` и сохранить изменения в энергонезависимую память командой `filetool.sh -b`.
+
+</details>
+
+##### Качество звука и бэкенды
+
+В настройках плагина можно выбрать максимальное качество аудио. Категории полностью соответствуют официальным клиентам Yandex Music
+Важно понимать, что настройка задаёт именно **максимальное запрошенное** качество. Что будет возвращено фактически — зависит от самого сервиса.
+
+<details>
+<summary><b>Дополнительные сведения про кодеки и качество</b></summary>
+
+
+
 
 | Настройка (pref) | `quality=` | `codecs=` (в порядке приоритета) | Типичный результат |
 |---|---|---|---|
@@ -86,6 +129,8 @@
 - `MP4Demux … enabled` — какой демукс-бэкенд работает;
 - `YANDEX: Set content_type=…` — формат, записанный в БД;
 - `YANDEX: Streaming decryption … (aes_backend=…)` — AES-бэкенд.
+
+</details>
 
 ##### В планах (TODO)
  - Интеграция с протоколом Ynison
@@ -140,18 +185,57 @@ OAuth authorization is required. Open the plugin settings and use one of the met
 4. **Drag-and-drop:** click "Login to yandex", authenticate in the opened window, and drag the URL with the token from the browser's address bar into the settings field.
 5. **Manual:** use [yandex-music-token](https://github.com/MarshalX/yandex-music-token) and paste the token manually.
 
-##### Audio Quality and Backends
+
 
 ###### Optional Components
 
+Additionally, **Crypt::Rijndael** and **ffmpeg** may be required.
+
 | Component | What it is for | If not installed |
 |---|---|---|
-| **Crypt::Rijndael** | Fast AES decryption of encrypted (encraw) streams | The plugin keeps working on the built-in pure-Perl AES — slower, higher CPU load (noticeable on weak/ARM machines). Install: `sudo apt install libcrypt-rijndael-perl` |
-| **ffmpeg** | Extracting FLAC/AAC from the MP4 container ("FFmpeg" demux mode) | The built-in pure-Perl demuxer is used; if ffmpeg is not found, the demux setting is forced to "Internal" |
+| **Crypt::Rijndael** | Fast AES decryption of encrypted (encraw) streams | The plugin keeps working on the built-in pure-Perl AES — slower, higher CPU load (noticeable on weak/ARM machines). Install (Linux): `sudo apt install libcrypt-rijndael-perl` |
+| **ffmpeg** | Extracting FLAC/AAC from the MP4 container ("FFmpeg" demux mode) | The built-in pure-Perl demuxer is used; if ffmpeg is not found, the demux setting is forced to "Internal". Install (Linux): `sudo apt install ffmpeg` |
 
-###### Quality
+<details>
+<summary><b>Installing the components on different platforms</b></summary>
 
-The setting defines the **maximum requested** quality. What is actually returned depends on the service itself.
+**Linux (Debian/Ubuntu)** — the commands from the table above:
+
+```bash
+sudo apt install libcrypt-rijndael-perl ffmpeg
+```
+
+**Windows.** On 64-bit Windows with a standard Lyrion Music Server installation, Crypt::Rijndael appears in the system automatically together with the bundled Strawberry Perl — no separate installation needed. ffmpeg is easiest to install via the built-in package manager:
+
+```powershell
+winget install Gyan.FFmpeg
+```
+
+Alternatively, download a ready-made archive (Gyan or BtbN builds), unpack it and add the `bin` folder path to the system `PATH` variable.
+
+**macOS** — most convenient via the Homebrew package manager:
+
+```bash
+brew install ffmpeg cpanminus
+cpanm Crypt::Rijndael
+```
+
+**Raspberry Pi**
+
+- Raspberry Pi OS / DietPi: the standard `apt` commands are used, as in regular Debian/Ubuntu (see Linux above).
+- piCorePlayer (Tiny Core Linux): the system runs in RAM and uses its own package manager, `tce-load`.
+  1. **ffmpeg**: installed via the piCorePlayer web interface (*LMS → Install additional packages* tab, or via *Extensions* → select `ffmpeg.tcz`).
+  2. **Crypt::Rijndael**: a ready-made `.tcz` package may be missing from the base repository. You will need to install the compiler (`compiletc.tcz` and `perl5.tcz` via `tce-load -wi`), build the module via `cpan Crypt::Rijndael`, and persist the changes to non-volatile storage with `filetool.sh -b`.
+
+</details>
+
+##### Audio Quality and Backends
+
+In the plugin settings you can select the maximum audio quality. The categories exactly match the official Yandex Music clients.
+It is important to understand that the setting defines the **maximum requested** quality — what is actually returned depends on the service itself.
+
+<details>
+<summary><b>More on codecs and quality</b></summary>
 
 | Setting (pref) | `quality=` | `codecs=` (in priority order) | Typical result |
 |---|---|---|---|
@@ -195,6 +279,8 @@ The `codecs` list is sent to the server as a priority list: the first available 
 - `MP4Demux … enabled` — which demux backend is running;
 - `YANDEX: Set content_type=…` — the format written to the DB;
 - `YANDEX: Streaming decryption … (aes_backend=…)` — the AES backend.
+
+</details>
 
 ##### Roadmap (TODO)
  - Ynison protocol integration
