@@ -42,7 +42,7 @@
 
 ###### Качество (Quality)
 
-Настройка задаёт **максимальное запрошенное** качество. Фактический кодек зависит от подписки и конкретного трека.
+Настройка задаёт **максимальное запрошенное** качество. Что будет возвращено фактически — зависит от самого сервиса.
 
 | Настройка (pref) | `quality=` | `codecs=` (в порядке приоритета) | Типичный результат |
 |---|---|---|---|
@@ -151,7 +151,7 @@ OAuth authorization is required. Open the plugin settings and use one of the met
 
 ###### Quality
 
-The setting defines the **maximum requested** quality. The actual codec depends on the subscription and the specific track.
+The setting defines the **maximum requested** quality. What is actually returned depends on the service itself.
 
 | Setting (pref) | `quality=` | `codecs=` (in priority order) | Typical result |
 |---|---|---|---|
