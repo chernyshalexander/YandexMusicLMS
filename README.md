@@ -67,7 +67,7 @@
 
 | Вариант | Описание |
 |---|---|
-| FFmpeg (external) | Внешний транскодер; требует установленный ffmpeg |
+| FFmpeg (external) | Внешний ffmpeg; stream-copy FLAC/AAC из MP4 без перекодирования (FLAC → raw FLAC, AAC → ADTS) |
 | Internal (pure Perl) | Встроенный демуксер, ffmpeg не требуется |
 
 ###### Как это складывается вместе
@@ -75,10 +75,12 @@
 - **raw включён (по умолчанию):** AES-бэкенд не участвует вообще — независимо от его настройки. Для FLAC нужен только демукс (FLAC приходит в MP4-контейнере).
 - **raw выключен или заблокирован:** поток encraw → расшифровка выбранным AES-бэкендом + демукс.
 - **Если трек/аккаунт не даёт FLAC** при «Превосходном» — Яндекс вернёт лучший доступный вариант (AAC/MP3), и в интерфейсе отобразится фактический формат.
+- **AAC-треки при FFmpeg-демуксе:** SqueezePlay-плееры (Touch, Radio, SqueezePlay) декодируют AAC нативно — сервер делает только remux в ADTS (stream-copy). Плееры без нативного AAC (Classic, Transporter, Boom) получают перекодирование в FLAC, SB1/SLIMP3 — в MP3, как и раньше.
 
 ###### Что реально используется — смотреть в `server.log`
 
 - `YANDEX: get-file-info OK … transport=… codec=…` — качество, транспорт и кодек;
+- `Matched: yma->aac` / `Matched: yma->flc` — какой путь выбран для AAC-трека (нативный ADTS или перекодирование в FLAC);
 - `MP4Demux … enabled` — какой демукс-бэкенд работает;
 - `YANDEX: Set content_type=…` — формат, записанный в БД;
 - `YANDEX: Streaming decryption … (aes_backend=…)` — AES-бэкенд.
@@ -172,7 +174,7 @@ The setting defines the **maximum requested** quality. The actual codec depends 
 
 | Option | Description |
 |---|---|
-| FFmpeg (external) | External transcoder; requires ffmpeg installed |
+| FFmpeg (external) | External ffmpeg; stream-copy of FLAC/AAC out of MP4 without re-encoding (FLAC → raw FLAC, AAC → ADTS) |
 | Internal (pure Perl) | Built-in demuxer, no ffmpeg required |
 
 ###### How It All Fits Together
@@ -180,10 +182,12 @@ The setting defines the **maximum requested** quality. The actual codec depends 
 - **raw enabled (default):** the AES backend is not involved at all — regardless of its setting. FLAC only needs a demuxer (FLAC arrives in an MP4 container).
 - **raw disabled or blocked:** encraw stream → decryption via the selected AES backend + demuxing.
 - **If the track/account does not provide FLAC** at "Superb" — Yandex returns the best available option (AAC/MP3), and the actual format is shown in the UI.
+- **AAC tracks with the FFmpeg demux backend:** SqueezePlay players (Touch, Radio, SqueezePlay) decode AAC natively — the server only remuxes to ADTS (stream-copy). Players without native AAC (Classic, Transporter, Boom) keep the FLAC transcoding, SB1/SLIMP3 get MP3, as before.
 
 ###### What Is Actually Used — Check `server.log`
 
 - `YANDEX: get-file-info OK … transport=… codec=…` — quality, transport and codec;
+- `Matched: yma->aac` / `Matched: yma->flc` — which path an AAC track takes (native ADTS or FLAC transcoding);
 - `MP4Demux … enabled` — which demux backend is running;
 - `YANDEX: Set content_type=…` — the format written to the DB;
 - `YANDEX: Streaming decryption … (aes_backend=…)` — the AES backend.
