@@ -159,7 +159,7 @@ sub _redirect {
     }
     if (!$gw || ref $gw ne 'HASH' || !$gw->{host}) {
         $self->{log}->event('error', transport => $self->{transport}, conn => $conn, reason => ($why || 'no redirect'));
-        if ($auth == 401) {
+        if (defined $auth && $auth == 401) {
             $self->{exit_code} = 2;
             $self->{log}->event('token_expired', transport => $self->{transport}, conn => $conn);
             return undef;
@@ -278,7 +278,7 @@ sub _on_event {
         my $json = $ev->{json};
         my ($kind, $err) = Plugins::yandex::Ynison::Message::parse_frame($json);
         $self->{log}->frame(dir => 'in', transport => $self->{transport}, conn => $conn,
-                            type => ($kind eq 'error' ? 'error' : _type_of($json)),
+                            type => ($kind eq 'error' ? 'error' : _type_of($json, $kind)),
                             defined $json->{rid} ? (rid => $json->{rid}) : (),
                             frame => $json);
         $policy->on_healthy;
@@ -331,9 +331,13 @@ sub _doze {
 }
 
 sub _type_of {
-    my ($frame) = @_;
+    my ($frame, $kind) = @_;
     my ($k) = grep { /^(update_|sync_)/ } keys %$frame;
-    return $k // 'other';
+    return $k if $k;
+    # the server pushes the bare FullState (player_state/devices/...) without
+    # the update_ wrapper - it is the update_full_state content, inbound.
+    return 'update_full_state' if ($kind // '') eq 'state';
+    return 'other';
 }
 
 1;

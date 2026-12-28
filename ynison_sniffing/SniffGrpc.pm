@@ -73,10 +73,17 @@ sub _dial {
     my ($self, $host, $port) = @_;
     my $sock = $self->{tls}
         ? IO::Socket::SSL->new(PeerAddr => $host, PeerPort => $port, Proto => 'tcp',
-                               Timeout => $C->WS_CONNECT_TIMEOUT(), SSL_verify_mode => 0x01)
+                               Timeout => $C->WS_CONNECT_TIMEOUT(), SSL_verify_mode => 0x01,
+                               SSL_alpn_protocols => [ $C->GRPC_ALPN() ],
+                               SSL_hostname       => $host)
         : IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port, Proto => 'tcp',
                                 Timeout => $C->WS_CONNECT_TIMEOUT());
     return (0, "dial $host:$port: $!") unless $sock;
+    if ($self->{tls}) {    # without ALPN h2 the front answers with plain HTTP/1.1
+        my $alpn = eval { $sock->get_alpn_selected };
+        return (0, "dial $host:$port: negotiated '" . ($alpn // 'nothing') . "' instead of h2")
+            if defined $alpn && length $alpn && $alpn ne $C->GRPC_ALPN();
+    }
     $sock->autoflush(1);
     $self->{sock} = $sock;
     $self->{h2}   = Plugins::yandex::Ynison::Grpc::H2->new;
@@ -157,6 +164,8 @@ sub fetch_redirect {
 
 sub redirect_result {
     my ($trailers, $msg) = @_;
+    return (undef, undef, 'no grpc trailers (connection failed before the trailers)')
+        unless defined $trailers && ref $trailers eq 'ARRAY';
     my $st = Plugins::yandex::Ynison::Grpc::Framing::trailer_status($trailers);
     return (undef, undef, 'no grpc-status') unless $st;
     if ($st->{ok}) {
