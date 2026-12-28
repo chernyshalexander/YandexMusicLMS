@@ -35,10 +35,13 @@ is one of
 
 ref is undef for plain scalars. Entries are ordered by field number, so
 encoding is deterministic. Fields whose referenced message table is absent
-(Session, Queue, Shuffle, InitialEntity, PlayerQueueOptions, PlayerQueueInject,
-UpdatePlayerQueueInject, UpdateVolume, SyncStateFromEOV - all out of the MVP
+(Session, Shuffle, InitialEntity, PlayerQueueInject,
+UpdatePlayerQueueInject, UpdateVolume, SyncStateFromEOV - out of the MVP
 scope) are skipped on decode and rejected on encode: the codec dies naming the
-missing table.
+missing table. The PlayerQueue.queue oneof (R5 of
+docs/ynison-v3.3-alignment-recommendations.md) IS in scope: the wave branch
+carries the rotor session id radio_replenish needs, and
+WaveQueue.recommended_playable_list carries the in-state wave recommendations.
 
 =cut
 
@@ -70,7 +73,7 @@ use Exporter ();
 
 our @ISA       = ('Exporter');
 our @EXPORT_OK = qw(MESSAGES DEVICE_TYPE INTERCEPTION ENTITY_TYPE ENTITY_CONTEXT REPEAT_MODE
-                    PLAYABLE_TYPE enum_num enum_name);
+                    PLAYABLE_TYPE WAVE_SOURCE_TYPE enum_num enum_name);
 our %EXPORT_TAGS = (all => \@EXPORT_OK);
 
 # ---- enums (name -> number; the reverse maps are built below) ---------------
@@ -126,6 +129,11 @@ my %PLAYABLE_TYPE = (
     LOCAL_TRACK => 2,
     INFINITE    => 3,
     VIDEO_CLIP  => 4,
+);
+# Nested enum Queue.WaveQueue.EntityOptions.WaveSource.SourceType.
+my %WAVE_SOURCE_TYPE = (
+    ONLINE_BY_DEFAULT => 0,
+    OFFLINE           => 1,
 );
 
 # ---- message tables (ordered by field number) --------------------------------
@@ -196,11 +204,61 @@ my %MESSAGES = (
         ['entity_context',       8,  'varint_enum', 'ENTITY_CONTEXT'],
         ['from_optional',        9,  'string_value'],
         ['initial_entity_optional', 10, 'message', 'InitialEntity'],   # no table: skipped
-        ['adding_options_optional', 11, 'message', 'PlayerQueueOptions'],# no table: skipped
-        ['queue',                12, 'message', 'Queue'],             # WaveQueue oneof: skipped
+        ['adding_options_optional', 11, 'message', 'PlayerQueueOptions'],
+        ['queue',                12, 'message', 'Queue'],             # the oneof: the wave branch is ours
         ['navigation_id_optional',      13, 'string_value'],
         ['filter_optional',             14, 'string_value'],
         ['playback_action_id_optional', 15, 'string_value'],
+    ],
+    Queue => [    # the PlayerQueue.queue oneof; only the wave branch feeds
+                  # radio_replenish (rotor session id) and R4 (the wave's
+                  # in-state recommendations); local_tracks_queue (5) has no
+                  # fields on the wire and stays skipped like an unknown field
+        ['wave_queue',       1, 'message', 'WaveQueue'],
+        ['generative_queue', 2, 'message', 'GenerativeQueue'],
+        ['fm_radio_queue',   3, 'message', 'FmRadioQueue'],
+        ['video_wave_queue', 4, 'message', 'VideoWaveQueue'],
+    ],
+    WaveQueue => [
+        ['recommended_playable_list', 1,  'message_list', 'Playable'],   # in-state wave recommendations
+        ['live_playable_index',       2,  'varint'],                    # int32, may be -1
+        ['entity_options',            3,  'message', 'EntityOptions'],
+        ['navigation_id_optional',      4, 'string_value'],
+        ['playback_action_id_optional', 5, 'string_value'],
+    ],
+    EntityOptions => [
+        ['wave_entity_optional', 1, 'message', 'WaveSession'],
+        ['track_sources',        2, 'message_list', 'TrackSourceWithKey'],
+    ],
+    WaveSession => [
+        ['session_id', 1, 'string'],
+        ['seeds',      2, 'string_list'],
+    ],
+    TrackSourceWithKey => [
+        ['key',              1, 'varint'],                    # uint32
+        ['wave_source',      2, 'message', 'WaveSource'],
+        ['phonoteka_source', 3, 'message', 'PhonotekaSource'],
+    ],
+    WaveSource => [
+        ['source_type', 1, 'varint_enum', 'WAVE_SOURCE_TYPE'],
+    ],
+    PhonotekaSource => [
+        ['entity_context', 1, 'varint_enum', 'ENTITY_CONTEXT'],
+        ['artist_id',      2, 'message', 'ArtistId'],
+        ['playlist_id',    3, 'message', 'PlaylistId'],
+        ['album_id',       4, 'message', 'AlbumId'],
+    ],
+    ArtistId   => [ ['id', 1, 'string'] ],
+    PlaylistId => [ ['id', 1, 'string'], ['filter_optional', 2, 'string_value'] ],
+    AlbumId    => [ ['id', 1, 'string'] ],
+    GenerativeQueue => [ ['id', 1, 'string'] ],
+    FmRadioQueue    => [ ['id', 1, 'string'] ],
+    VideoWaveQueue  => [ ['id', 1, 'string'] ],
+    PlayerQueueOptions => [
+        ['radio_options', 1, 'message', 'RadioOptions'],
+    ],
+    RadioOptions => [
+        ['session_id', 1, 'string'],
     ],
     PlayerStateOptions => [
         ['repeat_mode', 1, 'varint_enum', 'REPEAT_MODE'],
@@ -276,12 +334,13 @@ my %MESSAGES = (
 );
 
 my %ENUMS = (
-    DEVICE_TYPE    => \%DEVICE_TYPE,
-    INTERCEPTION   => \%INTERCEPTION,
-    ENTITY_TYPE    => \%ENTITY_TYPE,
-    ENTITY_CONTEXT => \%ENTITY_CONTEXT,
-    REPEAT_MODE    => \%REPEAT_MODE,
-    PLAYABLE_TYPE  => \%PLAYABLE_TYPE,
+    DEVICE_TYPE      => \%DEVICE_TYPE,
+    INTERCEPTION     => \%INTERCEPTION,
+    ENTITY_TYPE      => \%ENTITY_TYPE,
+    ENTITY_CONTEXT   => \%ENTITY_CONTEXT,
+    REPEAT_MODE      => \%REPEAT_MODE,
+    PLAYABLE_TYPE    => \%PLAYABLE_TYPE,
+    WAVE_SOURCE_TYPE => \%WAVE_SOURCE_TYPE,
 );
 
 my %ENUM_NAMES = map { $_ => { reverse %{ $ENUMS{$_} } } } keys %ENUMS;
@@ -295,6 +354,7 @@ sub ENTITY_TYPE   { \%ENTITY_TYPE }
 sub ENTITY_CONTEXT{ \%ENTITY_CONTEXT }
 sub REPEAT_MODE   { \%REPEAT_MODE }
 sub PLAYABLE_TYPE { \%PLAYABLE_TYPE }
+sub WAVE_SOURCE_TYPE { \%WAVE_SOURCE_TYPE }
 
 # enum_num('DEVICE_TYPE', 'WEB') -> 1; dies on an unknown name.
 sub enum_num {

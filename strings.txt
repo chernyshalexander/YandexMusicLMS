@@ -839,6 +839,34 @@ PLUGIN_YANDEX_YNISON_DEBUG_DESCRIPTION
 	EN	Enable detailed logging and extended debugging information for Ynison multi-device sync.
 	RU	Включить подробное логирование и расширенную отладочную информацию для синхронизации Ynison между устройствами.
 
+PLUGIN_YANDEX_YNISON_VISIBILITY
+	EN	Device visibility
+	RU	Видимость устройства
+
+PLUGIN_YANDEX_YNISON_VISIBILITY_DESC
+	EN	When this player appears in the Yandex Music app's device list. Always - as long as the plugin is enabled (a phone cast needs the device listed before playback starts). On demand - only while Yandex content plays, lingering a while after it stops. Never - the device never appears, Ynison stays off.
+	RU	Когда этот плеер появляется в списке устройств приложения Яндекс Музыка. «Всегда» - пока плагин включён (для трансляции с телефона устройство должно быть в списке до начала воспроизведения). «По требованию» - только пока играет Яндекс-контент, с задержкой после его остановки. «Никогда» - устройство не появляется, Ynison выключен.
+
+PLUGIN_YANDEX_YNISON_VISIBILITY_ALWAYS
+	EN	Always
+	RU	Всегда
+
+PLUGIN_YANDEX_YNISON_VISIBILITY_ONDEMAND
+	EN	On demand (while Yandex content plays)
+	RU	По требованию (пока играет Яндекс-контент)
+
+PLUGIN_YANDEX_YNISON_VISIBILITY_NEVER
+	EN	Never
+	RU	Никогда
+
+PLUGIN_YANDEX_YNISON_LINGER
+	EN	Linger before disconnect (minutes)
+	RU	Задержка перед отключением (минуты)
+
+PLUGIN_YANDEX_YNISON_LINGER_DESC
+	EN	In "on demand" mode the device stays in the app this many minutes after Yandex content stops, then disconnects.
+	RU	В режиме «по требованию» устройство остаётся в приложении указанное число минут после остановки Яндекс-контента, затем отключается.
+
 PLUGIN_YANDEX_ACCOUNTS
 	EN	Accounts
 	RU	Аккаунты

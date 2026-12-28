@@ -883,6 +883,21 @@ desc="PLUGIN_YANDEX_SHOW_AUDIOBOOKS_IN_COLLECTION_DESC" %]
             %]>
     </div>
     [% END %]
+    [% WRAPPER setting title="PLUGIN_YANDEX_YNISON_VISIBILITY" desc="PLUGIN_YANDEX_YNISON_VISIBILITY_DESC" %]
+    <div class="prefDesc">
+        <select name="pref_ynison_visibility" id="pref_ynison_visibility">
+            <option value="always" [% IF prefs.ynison_visibility == 'always' || !prefs.ynison_visibility %]selected[% END %]>[% "PLUGIN_YANDEX_YNISON_VISIBILITY_ALWAYS" | string %]</option>
+            <option value="ondemand" [% IF prefs.ynison_visibility == 'ondemand' %]selected[% END %]>[% "PLUGIN_YANDEX_YNISON_VISIBILITY_ONDEMAND" | string %]</option>
+            <option value="never" [% IF prefs.ynison_visibility == 'never' %]selected[% END %]>[% "PLUGIN_YANDEX_YNISON_VISIBILITY_NEVER" | string %]</option>
+        </select>
+    </div>
+    [% END %]
+    [% WRAPPER setting title="PLUGIN_YANDEX_YNISON_LINGER" desc="PLUGIN_YANDEX_YNISON_LINGER_DESC" %]
+    <div class="prefDesc" id="ynison_linger_row" style="[% IF prefs.ynison_visibility != 'ondemand' && prefs.ynison_visibility %]display:none;[% END %]">
+        <input type="number" name="pref_ynison_ondemand_linger" id="pref_ynison_ondemand_linger" min="1" max="60"
+            value="[% prefs.ynison_ondemand_linger || 10 %]" size="3">
+    </div>
+    [% END %]
 </div>
 <script type="text/javascript">
 (function () {
@@ -922,14 +937,25 @@ desc="PLUGIN_YANDEX_SHOW_AUDIOBOOKS_IN_COLLECTION_DESC" %]
 
 <script type="text/javascript">
 (function () {
-    // The debug checkbox only exists while a real Ynison transport is
-    // selected; 'disabled' is the master off switch and hides the row.
-    var transport = document.getElementById('pref_ynison_transport');
-    var debugRow  = document.getElementById('ynison_debug_settings');
+    // The debug checkbox and the visibility settings only exist while a real
+    // Ynison transport is selected; 'disabled' is the master off switch and
+    // hides the rows. The linger input only matters in 'ondemand' mode.
+    var transport  = document.getElementById('pref_ynison_transport');
+    var debugRow   = document.getElementById('ynison_debug_settings');
+    var visibility = document.getElementById('pref_ynison_visibility');
+    var lingerRow  = document.getElementById('ynison_linger_row');
     if (!transport || !debugRow) return;
+
+    function syncVisibility() {
+        if (!visibility || !lingerRow) return;
+        lingerRow.style.display = (visibility.value === 'ondemand') ? 'block' : 'none';
+    }
+    if (visibility) visibility.addEventListener('change', syncVisibility);
+    syncVisibility();
 
     transport.addEventListener('change', function () {
         debugRow.style.display = (this.value === 'disabled') ? 'none' : 'block';
+        if (this.value === 'disabled') syncVisibility();
     });
 })();
 </script>

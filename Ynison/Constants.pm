@@ -37,7 +37,7 @@ use constant {
     DEVICE_TYPE_WEB     => 'WEB',    # DeviceType.WEB as protobuf-JSON (enum names)
     DEVICE_TYPE_WEB_NUM => 1,        # DeviceType.WEB in the Sec-WebSocket-Protocol header (numbers)
     APP_NAME            => 'yandex-music-lms',
-    APP_VERSION         => '0.798',  # keep equal to <version> in install.xml (wiring.t checks it)
+    APP_VERSION         => '0.798.2',  # keep equal to <version> in install.xml (wiring.t checks it)
     VOLUME_GRANULARITY  => 100,
 
     INTERCEPT_NONE    => 'DO_NOT_INTERCEPT_BY_DEFAULT',
@@ -48,6 +48,9 @@ use constant {
     RECONNECT_IDLE_DELAY  => 300,
     RETRYABLE_GRPC_CODES  => { 8 => 1, 10 => 1, 14 => 1 },
     RECONNECT_ERROR_CODES => { '300100001' => 1, '300100002' => 1 },
+    REBALANCE_WINDOW_S    => 60,   # a rebalance series is counted inside this window
+    REBALANCE_SERIES_LIMIT => 3,   # a series this long climbs the ladder instead of re-dialing
+    RECONNECT_JITTER_S    => 0.25, # 0-250 ms added to ladder delays (anti-lockstep, like the reference)
 
     STATUS_DEDUP_WINDOW_MS  => 2000,
     ECHO_WATERMARK_WINDOW_S => 2,

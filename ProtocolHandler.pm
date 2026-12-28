@@ -719,9 +719,26 @@ sub _resolveStreamUrl {
             }
 
             # Report success
+            if (my $mc = $song->master()) {
+                $mc->pluginData('yandex_url_fail_streak', 0);
+            }
             $successCb->();
         } else {
             $log->error("YANDEX: URL resolution failed: $error");
+            # R7 of docs/ynison-v3.3-alignment-recommendations.md: after five
+            # consecutive URL-resolution failures nothing in this
+            # account/session streams (expired rights, dead CDN region) - stop
+            # instead of skipping through the whole queue in a failure loop.
+            if (my $mc = $song->master()) {
+                my $streak = ($mc->pluginData('yandex_url_fail_streak') || 0) + 1;
+                $mc->pluginData('yandex_url_fail_streak', $streak);
+                if ($streak >= 5) {
+                    $mc->pluginData('yandex_url_fail_streak', 0);
+                    $log->error("YANDEX: 5 consecutive URL resolutions failed - stopping Yandex playback");
+                    eval { $mc->execute(['stop']); };
+                    $log->error("YANDEX: stop after consecutive failures failed: $@") if $@;
+                }
+            }
             $errorCb->($error);
         }
     });

@@ -82,6 +82,14 @@ sub initPlugin {
         # The transport pref doubles as Ynison's master switch: 'disabled'
         # (the default) is what the old enable_ynison checkbox used to do.
         ynison_transport => 'disabled',
+        # R6 of docs/ynison-v3.3-alignment-recommendations.md: when the device
+        # shows up in the app's Ynison list at all. 'always' (default) keeps
+        # today's 24/7 presence (a phone cast needs the device listed BEFORE
+        # playback starts); 'ondemand' joins only while Yandex content plays
+        # and lingers a while after it stops; 'never' is transport=disabled
+        # without hiding the rest of the settings UI.
+        ynison_visibility => 'always',
+        ynison_ondemand_linger => 10,
         ynison_debug => 0,
         yandex_wave_presets => [],
         show_wave_wizard     => 1,
@@ -115,6 +123,7 @@ sub initPlugin {
 
     # Keep Ynison creation/cleanup in step with the ynison_transport preference.
     $prefs->setChange(\&_on_ynison_transport_change, 'ynison_transport');
+    $prefs->setChange(\&_on_ynison_visibility_change, 'ynison_visibility');
     $prefs->setChange(\&_on_ynison_debug_change,     'ynison_debug');
 
     # Locate ffmpeg and expose its path to LMS so mp4-based media handling works.
@@ -298,7 +307,54 @@ sub _migrate_ynison_transport {
 # Ynison runs whenever a real transport is selected; 'disabled' is the master
 # off switch that used to be the enable_ynison checkbox.
 sub _ynison_enabled {
+    return 0 if ($prefs->get('ynison_visibility') || 'always') eq 'never';   # R6: same as disabled, UI stays
     return ($prefs->get('ynison_transport') || 'disabled') ne 'disabled';
+}
+
+# Whether this player may hold a Ynison instance right now (R6 of
+# docs/ynison-v3.3-alignment-recommendations.md). 'always' is today's 24/7
+# presence; 'ondemand' joins only while the player carries Yandex content - a
+# phone cast needs the device listed the moment content starts, but a quiet
+# LMS must not loiter in the app's device list. _ynison_enabled() already
+# handles 'never'; the guard lives here too so every start path funnels
+# through one check.
+sub _ynison_may_connect {
+    my ($client) = @_;
+    return 0 unless _ynison_enabled();
+    my $v = $prefs->get('ynison_visibility') || 'always';
+    return 1 if $v eq 'always';
+    return 0 unless $client;    # ondemand: no player context yet
+    my $song = $client->playingSong();
+    return ($song && $song->track() && $song->track()->url() =~ /^yandexmusic:\/\//) ? 1 : 0;
+}
+
+# ondemand: after the last Yandex content went away (the empty state was sent)
+# keep the device in the app for the linger interval, then disconnect - the
+# phone shows it just long enough for a hand-off, and the list stays clean.
+sub _ynison_arm_linger {
+    my ($client) = @_;
+    _ynison_cancel_linger($client);
+    my $minutes = $prefs->get('ynison_ondemand_linger') || 10;
+    $minutes = 10 if $minutes < 1;
+    $client->pluginData('ynison_linger_timer', Slim::Utils::Timers::setTimer($client, Time::HiRes::time() + $minutes * 60, sub {
+        my ($c) = @_;
+        $c->pluginData('ynison_linger_timer', undef);
+        if (exists $ynison_instances{$c->id()}) {
+            $log->info('YANDEX: ondemand linger elapsed - Ynison disconnects until Yandex content plays again');
+            $ynison_instances{$c->id()}->disconnect();
+            delete $ynison_instances{$c->id()};
+        }
+    }));
+    return;
+}
+
+sub _ynison_cancel_linger {
+    my ($client) = @_;
+    if (my $h = $client->pluginData('ynison_linger_timer')) {
+        Slim::Utils::Timers::killSpecific($h);
+        $client->pluginData('ynison_linger_timer', undef);
+    }
+    return;
 }
 
 # Initialize or refresh the Yandex API client for a specific account.
@@ -415,7 +471,7 @@ sub _init_api_client {
 sub _start_ynison_for_player {
     my ($player, $userId) = @_;
     return unless $player && $userId;
-    return unless _ynison_enabled();
+    return unless _ynison_may_connect($player);   # transport + visibility (R6)
     return $ynison_instances{$player->id()} if exists $ynison_instances{$player->id()};
     return unless exists $api_clients{$userId};
 
@@ -677,6 +733,10 @@ sub _apply_yandex_state {
         return;
     }
 
+    # R4: the remote's current track is the one being listened - record it in
+    # the rotor-session history the wave continuation is seeded from.
+    _ynison_note_played($ynison, $queue, $remote_track);
+
     my $lms_track = '';
     if (my $song = $client->playingSong()) {
         if (my $track = $song->track()) {
@@ -911,7 +971,50 @@ sub _rebuild_lms_queue_from_yandex {
     }
 }
 
-# Auto-replenish radio / My Vibe queues when near the end of playable_list
+# The rotor session id of a Ynison queue: fresh clients carry it in
+# queue.wave_queue (entity_id is deprecated); fall back to entity_id.
+sub _ynison_radio_session_id {
+    my ($queue) = @_;
+    return (($queue->{queue}{wave_queue}{entity_options}{wave_entity_optional}{session_id} // '')
+        || ($queue->{entity_id} // ''));
+}
+
+# The listened-tracks history the rotor builds wave continuation from (R4 of
+# docs/ynison-v3.3-alignment-recommendations.md): a ring of at most 100
+# 'id:album_id' entries for the CURRENT rotor session; a session change resets
+# it (and with it the starved-batch counters). A track whose album is unknown
+# is not recorded: the history is the context recommendations are seeded from,
+# and a bare id pollutes it.
+sub _ynison_note_played {
+    my ($ynison, $queue, $track_id) = @_;
+    return unless $ynison && $queue && $track_id;
+    my $sid = _ynison_radio_session_id($queue) or return;
+    if (($ynison->{radio_history_sid} // '') ne $sid) {
+        $ynison->{radio_history_sid} = $sid;
+        $ynison->{radio_history}     = [];
+        $ynison->{radio_dup_fetches} = 0;
+        $ynison->{radio_starved}     = 0;
+    }
+    my $item;
+    my $list = $queue->{playable_list} // [];
+    for my $i (0 .. $#$list) {
+        if (($list->[$i]{playable_id} // '') eq $track_id) { $item = $list->[$i]; last }
+    }
+    return unless $item;
+    my $album = $item->{album_id_optional} // '';
+    my $entry = length $album ? "$track_id:$album" : "$track_id";
+    return if @{ $ynison->{radio_history} || [] } && ($ynison->{radio_history}[-1] // '') eq $entry;
+    push @{ $ynison->{radio_history} }, $entry;
+    shift @{ $ynison->{radio_history} } while @{ $ynison->{radio_history} } > 100;
+    return;
+}
+
+# Auto-replenish radio / My Vibe queues when near the end of playable_list.
+# R4: the recommendations the wave state already carries are consumed first;
+# only when they are exhausted does the rotor session get asked for more, with
+# the listened-tracks history as the context. A batch made of nothing but
+# already-listened or already-queued tracks stops the extension after three
+# tries (the reference gives up the same way).
 sub _ynison_maybe_replenish_radio {
     my ($client, $ynison) = @_;
     return unless $client && $ynison;
@@ -928,11 +1031,38 @@ sub _ynison_maybe_replenish_radio {
     my $cur_idx = $queue->{current_playable_index} // 0;
     return unless $cur_idx >= $total - 2;  # Trigger prefetch on penultimate or last track
 
-    # Fresh clients carry the rotor session in queue.wave_queue
-    # (entity_id is deprecated); fall back to entity_id for old queues.
-    my $radio_session_id = ($queue->{queue}{wave_queue}{entity_options}{wave_entity_optional}{session_id} // '')
-                        || $queue->{entity_id};
+    my $radio_session_id = _ynison_radio_session_id($queue);
     return unless $radio_session_id;
+
+    # Nothing already in the playable list may enter it twice.
+    my $known = { map { ($_->{playable_id} // '') => 1 } @$list };
+
+    # In-state recommendations first: the wave carries a precomputed tail, and
+    # once an item lands in playable_list the known-check keeps it from being
+    # appended again on the next trigger.
+    my $recs = $queue->{queue}{wave_queue}{recommended_playable_list} // [];
+    my @rec_items;
+    for my $r (@$recs) {
+        my $tid = $r->{playable_id} // next;
+        next if $known->{ $tid };
+        $known->{ $tid } = 1;
+        push @rec_items, {
+            playable_id        => "" . $tid,
+            album_id_optional  => "" . ($r->{album_id_optional} // ''),
+            playable_type      => 'TRACK',
+            from               => $r->{from} // '',
+            title              => $r->{title} // '',
+            cover_url_optional => $r->{cover_url_optional} // '',
+        };
+    }
+    if (@rec_items) {
+        $log->info(sprintf('YANDEX: Consuming %d in-state wave recommendations for session %s (current idx %d of %d)',
+            scalar(@rec_items), $radio_session_id, $cur_idx, $total));
+        _ynison_append_radio_items($client, $ynison, \@rec_items);
+        return;
+    }
+
+    return if $ynison->{radio_starved};    # three starved batches: this session has nothing new
 
     my $last_track = $list->[-1];
     my $last_track_id = $last_track->{playable_id} // return;
@@ -940,8 +1070,8 @@ sub _ynison_maybe_replenish_radio {
     my $api_client = getAPIForClient($client) // return;
 
     $ynison->{prefetch_inflight} = 1;
-    $log->info(sprintf('YANDEX: Pre-fetching radio tracks for session %s (current idx %d of %d)',
-        $radio_session_id, $cur_idx, $total));
+    $log->info(sprintf('YANDEX: Pre-fetching radio tracks for session %s (current idx %d of %d, %d history items)',
+        $radio_session_id, $cur_idx, $total, scalar @{ $ynison->{radio_history} || [] }));
 
     $api_client->rotor_session_tracks(
         $radio_session_id,
@@ -950,16 +1080,17 @@ sub _ynison_maybe_replenish_radio {
             my $res = shift;
             $ynison->{prefetch_inflight} = 0;
             my $new_tracks = $res->{tracks} // [];
-            return unless @$new_tracks;
 
-            $log->info(sprintf('YANDEX: Received %d new tracks for radio session %s',
-                scalar(@$new_tracks), $radio_session_id));
+            # The queue may have moved on since the request: skip against it too.
+            my %current = map { ($_->{playable_id} // '') => 1 }
+                @{ ($ynison->{yandex_queue} || {})->{playable_list} || [] };
 
             my $from_field = $last_track->{from} // '';
             my @added_items;
-
             for my $t (@$new_tracks) {
                 my $tid = $t->{id} // next;
+                next if $known->{ $tid } || $current{ $tid };   # already queued or listened
+                $known->{ $tid } = 1;
                 my $album_id = ($t->{albums} && @{$t->{albums}} && $t->{albums}[0]{id})
                     ? ("" . $t->{albums}[0]{id}) : "";
 
@@ -971,27 +1102,46 @@ sub _ynison_maybe_replenish_radio {
                     title              => $t->{title} // '',
                     cover_url_optional => $t->{coverUri} // '',
                 };
-
-                # Append to LMS playlist without triggering new Yandex Cast
-                $ynison->{syncing_from_yandex} = 1;
-                $client->execute(['playlist', 'add', 'yandexmusic://' . $tid]);
-                $ynison->{syncing_from_yandex} = 0;
             }
 
-            return unless @added_items;
+            if (!@added_items) {
+                # Everything the rotor returned is already-listened or queued:
+                # count the batch as a failure (the reference retries the same
+                # way) and stop the extension after three in a row.
+                if (++$ynison->{radio_dup_fetches} >= 3) {
+                    $ynison->{radio_starved} = 1;
+                    $log->info("YANDEX: radio session $radio_session_id keeps returning listened tracks; wave extension paused for this session");
+                    return;
+                }
+                $log->info("YANDEX: rotor batch for $radio_session_id contained no new tracks (starved batch $ynison->{radio_dup_fetches} of 3)");
+                return;
+            }
+            $ynison->{radio_dup_fetches} = 0;
 
-            # Publish through the Adapter: 200-item window, index shift,
-            # compat cache (lesson L7).
-            $ynison->{syncing_from_yandex} = 1;
-            $ynison->radio_replenish(\@added_items);
-            $ynison->{syncing_from_yandex} = 0;
+            $log->info(sprintf('YANDEX: Received %d new tracks for radio session %s',
+                scalar(@added_items), $radio_session_id));
+            _ynison_append_radio_items($client, $ynison, \@added_items);
         },
         sub {
             my $err = shift;
             $ynison->{prefetch_inflight} = 0;
             $log->warn("YANDEX: Failed to replenish radio tracks: $err");
-        }
+        },
+        $ynison->{radio_history},
     );
+}
+
+# Append replenish items to the LMS playlist (without triggering a new Yandex
+# cast) and publish them through the Adapter: 200-item window, index shift,
+# compat cache (lesson L7).
+sub _ynison_append_radio_items {
+    my ($client, $ynison, $items) = @_;
+    return unless $items && @$items;
+    $ynison->{syncing_from_yandex} = 1;
+    $client->execute(['playlist', 'add', 'yandexmusic://' . $_->{playable_id}]) for @$items;
+    $ynison->radio_replenish($items);
+    $ynison->{syncing_from_yandex} = 0;
+    return;
 }
 
 sub _on_ynison_transport_change {
@@ -1019,6 +1169,31 @@ sub _on_ynison_transport_change {
         _start_ynison_for_player($player, $userId) if $userId;
     }
     $log->info("YANDEX: Ynison transport set to $transport");
+}
+
+# The visibility pref (R6) rebuilds the instances the same way the transport
+# pref does: 'always' recreates them immediately, 'ondemand'/'never' wait for
+# the player events that own the join/leave decisions.
+sub _on_ynison_visibility_change {
+    my (undef, $new_value) = @_;
+    my $visibility = $new_value || 'always';
+
+    foreach my $id (keys %ynison_instances) {
+        $ynison_instances{$id}->disconnect();
+        delete $ynison_instances{$id};
+    }
+    foreach my $player (Slim::Player::Client::clients()) {
+        _ynison_cancel_linger($player);
+    }
+
+    if ($visibility eq 'always') {
+        foreach my $player (Slim::Player::Client::clients()) {
+            my $userId = _getUserIdForClient($player);
+            _start_ynison_for_player($player, $userId) if $userId;
+        }
+    }
+    $log->info("YANDEX: Ynison visibility set to $visibility");
+    return;
 }
 
 sub _on_ynison_debug_change {
@@ -1078,6 +1253,7 @@ sub playerEventCallback {
             _handle_pause_or_stop($client);
             $client->pluginData('yandex_curr_track_id', '');
             _stop_progress_timer($client);
+            _ynison_cancel_linger($client);
             if (exists $ynison_instances{$client->id()}) {
                 $ynison_instances{$client->id()}->disconnect();
                 delete $ynison_instances{$client->id()};
@@ -1152,13 +1328,20 @@ sub playerEventCallback {
             if ($is_yandex) {
                 # Scenario 4: Local Control (LMS -> Yandex)
                 # We are playing Yandex Music, so we reflect local playback events to the Yandex app.
+                _ynison_cancel_linger($client);   # R6 ondemand: Yandex content is back, the device stays
                 if ($command eq 'pause' || $command eq 'play' || $command eq 'newsong') {
                     $ynison->{sent_paused} = $client->isPaused() ? 1 : 0;
                     # A new track needs seconds to fetch, parse and fill before
                     # its position means anything (see Ynison::SeekGuard).
                     _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_TRACK_START()) if $command eq 'newsong';
                     $ynison->update_state();
-                    _ynison_maybe_replenish_radio($client, $ynison) if $command eq 'newsong';
+                    if ($command eq 'newsong') {
+                        # R4: a locally advanced track is listened - record it
+                        # before the near-end trigger can ask the rotor for more.
+                        my ($tid) = $song && $song->track ? ($song->track->url =~ /yandexmusic:\/\/(\d+)/) : ();
+                        _ynison_note_played($ynison, $ynison->{yandex_queue}, $tid) if $tid;
+                        _ynison_maybe_replenish_radio($client, $ynison);
+                    }
                 }
                 elsif ($command eq 'time') {
                     _ynison_arm_grace($ynison, $YN_C->SEEK_GRACE_DEFAULT());
@@ -1169,28 +1352,52 @@ sub playerEventCallback {
                     my ($tid) = $song && $song->track ? ($song->track->url =~ /yandexmusic:\/\/(\d+)/) : ();
                     my $list = $ynison->{yandex_queue} ? ($ynison->{yandex_queue}{playable_list} || []) : [];
                     my $cached = $ynison->{yandex_queue}{current_playable_index} // -1;
-                    my $back = 0;
+                    my $new_idx;
                     for my $i (0 .. $#$list) {
-                        if (($list->[$i]{playable_id} // '') eq ($tid // '')) { $back = ($i < $cached) ? 1 : 0; last }
+                        if (($list->[$i]{playable_id} // '') eq ($tid // '')) { $new_idx = $i; last }
                     }
-                    # Diagnostics: an LMS-side jump publishes a skip to Ynison.
-                    # Whether that was a deliberate skip or LMS advancing its
-                    # own playlist is decided by the "cmd [...]" line above.
-                    $log->info("YANDEX: LMS jump -> publishing " . ($back ? 'skip_back' : 'skip_forward')
-                        . " to Ynison (LMS track @{[ $tid // '?' ]}, cached idx $cached, we_are_active=" . ($ynison->{we_are_active} ? 1 : 0) . ")");
-                    $back ? $ynison->skip_back : $ynison->skip_forward;
+                    # The official clients turn "previous" pressed past the
+                    # first seconds (3500 ms) into a restart of the current
+                    # track instead of a hop to the previous one (R7 of
+                    # docs/ynison-v3.3-alignment-recommendations.md). When LMS
+                    # did exactly that - the same id at the same index - the
+                    # old code published skip_forward, which would ADVANCE the
+                    # phone while LMS restarted: publish the position (a seek
+                    # to 0 from the session's point of view) instead. A genuine
+                    # hop still publishes skip_back/skip_forward; a track
+                    # outside the queue publishes nothing (update_state says
+                    # why in the log).
+                    if (!defined $new_idx) {
+                        $log->info("YANDEX: LMS jump -> track @{[ $tid // '?' ]} is not in the Ynison queue - nothing published");
+                    }
+                    elsif ($new_idx == $cached) {
+                        $log->info("YANDEX: LMS jump -> same track $tid (restart): publishing status, not a skip");
+                        $ynison->update_state();
+                    }
+                    else {
+                        $log->info("YANDEX: LMS jump -> publishing " . ($new_idx < $cached ? 'skip_back' : 'skip_forward')
+                            . " to Ynison (LMS track $tid, cached idx $cached, new idx $new_idx, we_are_active=" . ($ynison->{we_are_active} ? 1 : 0) . ")");
+                        $new_idx < $cached ? $ynison->skip_back : $ynison->skip_forward;
+                    }
                 }
                 # Remember that we have an active Yandex session
                 $client->pluginData('ynison_had_yandex_session', 1);
             } else {
                 # Scenario 1 & 5: Local Content Isolation & Local Override
-                # If the user switched to local content (FLAC, Spotify, etc.) and we previously 
+                # If the user switched to local content (FLAC, Spotify, etc.) and we previously
                 # had an active Yandex session, we must send an "empty" state to disconnect the app.
                 if ($client->pluginData('ynison_had_yandex_session')) {
                     $log->info("YANDEX: Local override detected. Sending empty state to clear Ynison session.");
-                    $ynison->{yandex_queue} = undef;  # Clear local queue cache
-                    $ynison->update_state();          # Sends the empty queue to disconnect the phone
+                    $ynison->{yandex_queue} = undef;              # Clear local queue cache
+                    # allow_empty: without it update_state returned silently on
+                    # non-Yandex content and the phone kept the stale queue
+                    # (the "Local override" publish never actually sent).
+                    $ynison->update_state(allow_empty => 1);      # Sends the empty queue to disconnect the phone
                     $client->pluginData('ynison_had_yandex_session', 0);
+                    # R6 ondemand: the device lingers a while for a possible
+                    # hand-off, then disconnects; 'always' keeps it listed.
+                    _ynison_arm_linger($client)
+                        if ($prefs->get('ynison_visibility') || 'always') eq 'ondemand';
                 }
                 # If we are just playing local content normally, we do NOT send any updates to Yandex.
             }

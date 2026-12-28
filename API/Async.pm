@@ -729,11 +729,15 @@ sub rotor_session_feedback {
 }
 
 sub rotor_session_tracks {
-    my ($self, $radio_session_id, $current_track_id, $callback, $error_callback) = @_;
+    my ($self, $radio_session_id, $current_track_id, $callback, $error_callback, $history) = @_;
     my $url = Plugins::yandex::API::Common::BASE_URL . '/rotor/session/' . uri_escape_utf8($radio_session_id) . '/tracks';
-    
+
+    # $history (optional arrayref of 'id:album_id' strings) is the listening
+    # context the rotor builds its recommendations from; a lone current track
+    # id yields noticeably poorer wave continuation (R4 of
+    # docs/ynison-v3.3-alignment-recommendations.md).
     my $data = {
-        'queue' => [$current_track_id],
+        'queue' => ($history && @$history) ? [@$history] : [$current_track_id],
     };
 
     $self->post(

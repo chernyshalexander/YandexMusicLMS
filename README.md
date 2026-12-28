@@ -29,7 +29,7 @@
 **Резервные способы** (если основные недоступны — раздел «Альтернативные методы входа» в настройках):
 3. **Захват через браузер:** перетащите кнопку "Capture token" на панель закладок браузера, нажмите «Login to yandex», в открывшемся окне авторизуйтесь в Яндексе, затем нажмите "Capture token" на панели закладок.
 4. **Drag-and-Drop:** нажмите «Login to yandex», в открывшемся окне авторизуйтесь в Яндексе и перетащите URL с токеном из адресной строки браузера в поле настройки.
-5. **Вручную:** используйте [yandex-music-token](https://github.com/MarshalX/yandex-music-token) и вставьте токен в поле настроек.
+5. **Вручную:** используйте [ym-token.marshal.dev](https://ym-token.marshal.dev) и вставьте токен в поле настроек.
 
 
 
@@ -183,7 +183,7 @@ OAuth authorization is required. Open the plugin settings and use one of the met
 **Backup methods** (if the primary ones are unavailable — the "Alternative Login Methods" section in the settings):
 3. **Browser capture:** drag the "Capture token" button to your browser's bookmark bar, click "Login to yandex", authenticate in the opened window, then click "Capture token" on the bookmark bar.
 4. **Drag-and-drop:** click "Login to yandex", authenticate in the opened window, and drag the URL with the token from the browser's address bar into the settings field.
-5. **Manual:** use [yandex-music-token](https://github.com/MarshalX/yandex-music-token) and paste the token manually.
+5. **Manual:** use [ym-token.marshal.dev](https://ym-token.marshal.dev) and paste the token manually.
 
 
 

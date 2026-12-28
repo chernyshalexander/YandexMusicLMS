@@ -66,7 +66,8 @@ sub new {
         clock       => $clock,
         logger      => $o{logger} // sub { },
         state       => Plugins::yandex::Ynison::State->new(device_id => $device->{device_id}, now_s => $clock),
-        policy      => Plugins::yandex::Ynison::ReconnectPolicy->new,
+        policy      => Plugins::yandex::Ynison::ReconnectPolicy->new(
+            defined $o{jitter_s} ? (jitter_s => $o{jitter_s}) : ()),   # tests pin the ladder: jitter_s => 0
         ws          => undef,
         redirect_ws => undef,
         strict_queue => [],                     # strict sends made while the channel is down
@@ -293,7 +294,8 @@ sub _on_frame {
     if ($kind eq 'error') {
         my $d = Plugins::yandex::Ynison::Message::error_details($payload);
         $self->{policy}->on_server_error($d->{code},
-            grpc_code => $d->{grpc_code}, go_away => $d->{go_away_s}, ladder => $d->{backoff_millis});
+            grpc_code => $d->{grpc_code}, go_away => $d->{go_away_s}, ladder => $d->{backoff_millis},
+            now => $self->{clock}->());          # the rebalance series is counted against the clock
         if ($d->{go_away_s}) {
             $self->_log('warn', "Yandex asked this device to stay away for $d->{go_away_s} s (code $d->{code}); reconnecting earlier would extend the wait");
         }
@@ -406,23 +408,34 @@ sub report_status {
     return $sent;
 }
 
-# heartbeat_status: the periodic app-level keepalive (legacy parity). It skips
-# the dedup and active-device gates on purpose: Ynison keeps a device listed as
-# online only while it keeps reporting, and a passive device otherwise sends
-# nothing for hours. Position/duration are clamped as usual; an unpaused status
-# over an empty queue is refused (constraint 17).
+# heartbeat_status: the periodic status publish of the Adapter tick. R1 of
+# docs/ynison-v3.3-alignment-recommendations.md: a passive device never
+# publishes a status. The reference gates every report on being the active
+# device, while this tick deliberately skipped that gate ("keep the device
+# online", commit 78f73f0) - and a passive device's heartbeat overwrote the
+# session status of whoever was actually playing. The gate retires that hack;
+# whether the device still stays listed and "online" without it is the open
+# R1.1 experiment of the same document. An active device publishes under the
+# same funnel report_status runs: duration fallback, the empty-queue gate
+# (constraint 17), the active-device gate and the dedup window - so a paused
+# LMS re-publishes only on real drift.
 sub heartbeat_status {
     my ($self, $progress, $duration, $paused) = @_;
     return 0 unless $self->{ready};
+    $duration = ($self->state->status || {})->{duration_ms} // 0 unless $duration && $duration > 0;
     $duration = 0 + ($duration // 0);
     return 0 if $duration <= 0;
     $paused = $paused ? 1 : 0;
     return 0 if !$paused && !defined $self->state->current_track_id;
+    return 0 unless $self->state->is_active;
     $progress = Plugins::yandex::Ynison::Message::clamp_progress($progress, $duration);
-    return $self->_send(Plugins::yandex::Ynison::Message::update_playing_status(
+    return 0 if $self->state->status_matches($progress, $duration, $paused);
+    my $sent = $self->_send(Plugins::yandex::Ynison::Message::update_playing_status(
         progress_ms => $progress, duration_ms => $duration, paused => $paused,
         version => Plugins::yandex::Ynison::Message::new_version($self->{device}{device_id}),
     ), 0);
+    $self->state->note_status_sent($progress, $duration, $paused) if $sent;
+    return $sent;
 }
 
 sub set_player_state {
