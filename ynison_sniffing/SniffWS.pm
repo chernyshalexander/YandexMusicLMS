@@ -62,6 +62,18 @@ sub socket { $_[0]{sock} }
 sub is_open { $_[0]{open} ? 1 : 0 }
 sub has_out { length $_[0]{buf_out} ? 1 : 0 }
 
+# A failed handshake must not leave a half-open engine behind: the reconnect
+# loop checks is_open() and would leak the fd on every rejected token. Best
+# effort only; the failure reason is decided by the caller.
+sub _connect_fail {
+    my ($self, $sock, $reason) = @_;
+    $self->{open}    = 0;
+    $self->{sock}    = undef;
+    $self->{buf_out} = '';
+    eval { close $sock if $sock };
+    return (0, $reason);
+}
+
 # Blocking dial + upgrade handshake. Returns (1) or (0, reason); the reason
 # carries "HTTP $status" for a rejected handshake (the 401 token path).
 sub connect {
@@ -81,21 +93,22 @@ sub connect {
     my $key = Plugins::yandex::Ynison::Message::ws_key();
     $self->{buf_out} .= Plugins::yandex::Ynison::Message::upgrade_request(
         host => $host, path => $path, key => $key, headers => $headers);
-    return (0, 'handshake write failed') unless $self->_blocking_flush($C->WS_CONNECT_TIMEOUT());
+    return $self->_connect_fail($sock, 'handshake write failed')
+        unless $self->_blocking_flush($C->WS_CONNECT_TIMEOUT());
     my $buf = '';
     my $deadline = Time::HiRes::time() + $C->WS_CONNECT_TIMEOUT();
     while (index($buf, "\r\n\r\n") < 0) {
         my $left = $deadline - Time::HiRes::time();
-        return (0, 'handshake timeout') if $left <= 0;
+        return $self->_connect_fail($sock, 'handshake timeout') if $left <= 0;
         my $sel = IO::Select->new($sock);
-        return (0, 'handshake: peer closed') unless $sel->can_read($left);
+        return $self->_connect_fail($sock, 'handshake: peer closed') unless $sel->can_read($left);
         my $n = sysread($sock, $buf, 65536, length $buf);
-        return (0, 'handshake: eof') if !defined $n || $n == 0;
+        return $self->_connect_fail($sock, 'handshake: eof') if !defined $n || $n == 0;
     }
     my ($status, $h, $rest) = parse_upgrade($buf);
-    return (0, "handshake: HTTP $status") unless $status && $status == 101;
+    return $self->_connect_fail($sock, "handshake: HTTP $status") unless $status && $status == 101;
     my $want = MIME::Base64::encode_base64(sha1($key . $GUID), '');
-    return (0, 'handshake: bad Sec-WebSocket-Accept')
+    return $self->_connect_fail($sock, 'handshake: bad Sec-WebSocket-Accept')
         unless ($h->{'sec-websocket-accept'} // '') eq $want;
     $self->{buf_in} = $rest;
     $self->_drain_in;
@@ -149,7 +162,11 @@ sub wait_event {
     return undef unless $sel->can_read($seconds // 0.5);
     my $chunk;
     my $n = sysread($self->{sock}, $chunk, 65536);
-    if (!defined $n) { $self->_fail("read: $!");     return undef }
+    if (!defined $n) {
+        return undef if $!{EINTR};    # a signal handler ran; try again later
+        $self->_fail("read: $!");
+        return undef;
+    }
     if ($n == 0)     { $self->_fail('eof (1006)');   return undef }
     $self->feed_bytes($chunk);
     return shift @{ $self->{events} };
