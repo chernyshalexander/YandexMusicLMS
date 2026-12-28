@@ -147,18 +147,24 @@ sub _redirect {
             return undef;
         }
         my $deadline = $self->{clock}->() + $C->REDIRECT_TIMEOUT();
-        while (my $ev = $t->wait_event(0.5)) {
-            if ($ev->{type} eq 'text') {
+        while ($self->{clock}->() <= $deadline) {
+            my $ev = $t->wait_event(0.5);
+            if ($ev && $ev->{type} eq 'text') {
                 $gw = $ev->{json};
                 last;
             }
-            last if $self->{clock}->() > $deadline;
+            last if !$t->is_open;
         }
         $t->close;
     }
     if (!$gw || ref $gw ne 'HASH' || !$gw->{host}) {
         $self->{log}->event('error', transport => $self->{transport}, conn => $conn, reason => ($why || 'no redirect'));
-        return undef if $auth == 401 || $self->{exit_code};
+        if ($auth == 401) {
+            $self->{exit_code} = 2;
+            $self->{log}->event('token_expired', transport => $self->{transport}, conn => $conn);
+            return undef;
+        }
+        return undef if $self->{exit_code};
         return undef;
     }
     $self->{log}->frame(dir => 'in', transport => $self->{transport}, conn => $conn,
@@ -200,9 +206,9 @@ sub _state_channel {
                                      $self->_headers($gw->{redirect_ticket}, $gw->{session_id}));
         if (!$ok) {
             $self->{log}->event('error', transport => 'ws', conn => $conn, reason => $why);
+            $t->close;
             return if $self->_auth_reject($why);
             $policy->on_transport_failure;
-            $t->close;
             return;
         }
     }
@@ -282,7 +288,7 @@ sub _on_event {
                             code => $d->{code}, grpc_code => $d->{grpc_code},
                             go_away_s => $d->{go_away_s}, message => $d->{message});
         $self->{log}->event('go_away', conn => $conn, seconds => $d->{go_away_s}) if $d->{go_away_s};
-        $policy->on_server_error($d->{code} ne '' ? $d->{code} : undef,
+        $policy->on_server_error(defined $d->{code} && $d->{code} ne '' ? $d->{code} : undef,
                                  go_away => $d->{go_away_s}, grpc_code => $d->{grpc_code});
         if ($d->{code} eq $C->ERR_UNAUTHENTICATED()) {
             $self->{exit_code} = 2;
