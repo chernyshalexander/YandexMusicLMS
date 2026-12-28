@@ -1,0 +1,24 @@
+# Ynison sniffer as a systemd user service.
+#
+# Install:
+#   cp ynison_sniffing/ynison-sniff.service ~/.config/systemd/user/
+#   # fix the two absolute paths below to your checkout
+#   systemctl --user daemon-reload
+#   loginctl enable-linger          # keep it running without an active session
+#   systemctl --user start ynison-sniff
+#
+# Logs: ynison_sniffing/logs/events-YYYYMMDD.jsonl (+ raw-*.jsonl with --raw)
+# Console: journalctl --user -u ynison-sniff -f
+
+[Unit]
+Description=Ynison protocol sniffer (passive observer of an account session)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/perl /home/chernysh/Projects/yandex/ynison_sniffing/sniffer.pl --transport grpc --raw
+WorkingDirectory=/home/chernysh/Projects/yandex
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
