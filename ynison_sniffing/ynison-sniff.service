@@ -9,6 +9,8 @@
 #
 # Logs: ynison_sniffing/logs/events-YYYYMMDD.jsonl (+ raw-*.jsonl with --raw)
 # Console: journalctl --user -u ynison-sniff -f
+# Exit 2 (token expired) is treated as success: the service stops until the
+# token in test/token.txt is refreshed.
 
 [Unit]
 Description=Ynison protocol sniffer (passive observer of an account session)
@@ -19,6 +21,9 @@ ExecStart=/usr/bin/perl /home/chernysh/Projects/yandex/ynison_sniffing/sniffer.p
 WorkingDirectory=/home/chernysh/Projects/yandex
 Restart=on-failure
 RestartSec=10
+# Exit 2 = token expired: count it as success so on-failure stops restarting
+# until the token in test/token.txt is refreshed.
+SuccessExitStatus=2
 
 [Install]
 WantedBy=default.target

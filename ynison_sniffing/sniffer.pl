@@ -68,6 +68,9 @@ GetOptions(
     'help'           => \$help,
 ) or die "usage: sniffer.pl --help\n";
 
+die "unknown --transport '$transport' (want ws or grpc)\n"
+    if defined $transport && $transport !~ /^(?:ws|grpc)$/;
+
 if ($help) {
     system('perldoc', '-T', $0);
     exit 0;

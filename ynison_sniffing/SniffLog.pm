@@ -49,13 +49,25 @@ sub _ts {
 
 sub _day { strftime('%Y%m%d', gmtime()) }
 
+# The next rotation index for (prefix, day): one above the highest archive
+# already in the log dir, so a restart does not clobber earlier archives.
+sub _next_seq {
+    my ($dir, $prefix, $day) = @_;
+    my $max = -1;
+    for my $f (glob("$dir/$prefix-$day-*.jsonl.gz")) {
+        $max = $1 if $f =~ /-(\d+)\.jsonl\.gz$/ && $1 > $max;
+    }
+    return $max < 0 ? 0 : $max;
+}
+
 sub _fh_for {
     my ($self, $st, $prefix) = @_;
-    my $name = "$prefix-" . _day() . '.jsonl';
+    my $day = _day();
+    my $name = "$prefix-$day.jsonl";
     return $st->{fh} if defined $st->{fh} && $st->{name} eq $name;
     close $st->{fh} if $st->{fh};
     my $path = "$self->{dir}/$name";
-    $st->{seq} = 0;
+    $st->{seq} = _next_seq($self->{dir}, $prefix, $day);
     open $st->{fh}, '>>', $path or die "SniffLog: $path: $!";
     $st->{fh}->autoflush(1);
     $st->{name} = $name;
